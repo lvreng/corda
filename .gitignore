@@ -4,16 +4,16 @@ web/node_modules/
 site/node_modules/
 
 # Runtime user data, SQLite databases, daemon secrets & memory mirrors (NEVER commit)
-data/
+/data/
 *.db
 *.db-wal
 *.db-shm
 
 # Build artifacts & native binaries
-dist/
-web/dist/
-web/dist-native/
-site/dist/
+/dist/
+/web/dist/
+/web/dist-native/
+/site/dist/
 *.apk
 *.aab
 *.AppImage
