@@ -1,0 +1,40 @@
+{
+  "id": "/mobile",
+  "name": "Corda 铭弦 · 移动主控",
+  "short_name": "Corda",
+  "description": "永续单对话多智能体桌面工作台移动端 — 通过 Tailscale 零信任私网随时随地指挥电脑完成任务。",
+  "start_url": "/mobile",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "portrait-primary",
+  "background_color": "#0B0D14",
+  "theme_color": "#0B0D14",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/icons/corda-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/corda-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "主控下发指令",
+      "short_name": "主控",
+      "url": "/mobile#command"
+    },
+    {
+      "name": "查看最终产出",
+      "short_name": "产出",
+      "url": "/mobile#outputs"
+    }
+  ]
+}

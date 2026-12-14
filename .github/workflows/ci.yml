@@ -1,0 +1,31 @@
+name: Corda 2.0 CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: |
+          npm install --ignore-scripts
+          npm --prefix web ci
+          npm --prefix site ci
+      - name: Build Web UI & Showcase Site
+        run: |
+          npm run build:web
+          npm --prefix site run build
+      - name: Run Syntax Checks
+        run: |
+          for f in server/*.mjs bin/*.mjs mcp/*.mjs desktop/*.mjs; do node --check "$f"; done
+          python3 -m py_compile server/pty-helper.py
+      - name: Run 25-Test E2E Suite
+        run: npm test

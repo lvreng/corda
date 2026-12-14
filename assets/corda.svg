@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="corda-bg" x1="64" y1="24" x2="448" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#17191F"/>
+      <stop offset="55%" stop-color="#111318"/>
+      <stop offset="100%" stop-color="#0C0E12"/>
+    </linearGradient>
+    <linearGradient id="corda-rim" x1="24" y1="24" x2="488" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.12"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.07"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Swiss matte obsidian-graphite rounded squircle -->
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#corda-bg)"/>
+  <rect x="25" y="25" width="462" height="462" rx="107" stroke="url(#corda-rim)" stroke-width="2"/>
+
+  <!-- Three concentric pure-white resonant C-chord arcs (center 268, 256; +/-42 deg opening) -->
+  <g stroke="#FFFFFF" stroke-width="23" stroke-linecap="round" fill="none">
+    <!-- Outer harmonic arc (R = 158) -->
+    <path d="M 385.42 361.72 A 158 158 0 1 1 385.42 150.28"/>
+    <!-- Middle harmonic arc (R = 110) -->
+    <path d="M 349.75 329.60 A 110 110 0 1 1 349.75 182.40"/>
+    <!-- Inner primary arc (R = 62) -->
+    <path d="M 314.08 297.49 A 62 62 0 1 1 314.08 214.51"/>
+  </g>
+
+  <!-- Central flat Swiss electric-cobalt indelible memory node -->
+  <circle cx="268" cy="256" r="22" fill="#2563EB"/>
+</svg>

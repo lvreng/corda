@@ -1,0 +1,46 @@
+# Dependencies
+node_modules/
+web/node_modules/
+site/node_modules/
+
+# Runtime user data, SQLite databases, daemon secrets & memory mirrors (NEVER commit)
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Build artifacts & native binaries
+dist/
+web/dist/
+web/dist-native/
+site/dist/
+*.apk
+*.aab
+*.AppImage
+*.dmg
+*.exe
+
+# Local environment overrides & signing keys
+.env
+.env.local
+.env.*.local
+*.jks
+*.keystore
+*.pem
+*.key
+
+# Capacitor / Android Gradle build outputs
+web/android/.gradle/
+web/android/build/
+web/android/app/build/
+web/android/local.properties
+web/android/app/src/main/assets/public/
+web/android/capacitor-cordova-android-plugins/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
+.vscode/
+.idea/

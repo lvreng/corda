@@ -1,0 +1,34 @@
+{
+  "name": "corda",
+  "productName": "Corda",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "main": "desktop/main.mjs",
+  "bin": {
+    "corda": "./bin/corda.mjs"
+  },
+  "description": "Corda 2.0 (铭弦) — Perpetual Single-Thread Multi-Agent OS (Letta + OpenClaw + Lossless-Claw + Orca ADE)",
+  "scripts": {
+    "start": "node server/index.mjs",
+    "daemon:start": "node server/daemon.mjs start",
+    "daemon:stop": "node server/daemon.mjs stop",
+    "daemon:status": "node server/daemon.mjs status",
+    "desktop": "electron . --class=Corda",
+    "quit": "bash corda-desktop.sh --quit",
+    "corda": "node bin/corda.mjs",
+    "dev:server": "node --watch server/index.mjs",
+    "dev:web": "npm --prefix web run dev",
+    "build:web": "npm --prefix web run build",
+    "build:android": "bash scripts/build-android-apk.sh",
+    "dev:site": "npm --prefix site run dev",
+    "build:site": "npm --prefix site run build",
+    "preview:site": "npm --prefix site run preview",
+    "mcp": "node mcp/prismclaw-mcp.mjs",
+    "import:antigravity": "python3 scripts/import-antigravity.py",
+    "test": "node scripts/test-e2e.mjs"
+  },
+  "devDependencies": {
+    "electron": "^41.1.1"
+  }
+}
