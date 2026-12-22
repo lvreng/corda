@@ -1,4 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { ModelSelect, modelChoices, modelFamily, ModelEffort } from './ModelEffort';
+import { EffortSliderBar } from './EffortSliderBar';
 import { RefreshCw, ShieldCheck, Smartphone, Sparkles, X, Zap } from 'lucide-react';
 import type { AppSettings, ProvidersStatus } from '../types';
 
@@ -100,6 +102,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const agyProv = providers?.providers.find((p) => p.id === 'antigravity');
   const codexProv = providers?.providers.find((p) => p.id === 'codex');
+  const openaiCompatProv = providers?.providers.find((p) => p.id === 'openai_compat');
+  const fastModel = draft.orchestration?.fastRouterModel || '';
+  const fastProvider = [agyProv, codexProv].find((p) => p?.models.includes(fastModel));
+  const compatChoices = openaiCompatProv ? modelChoices(openaiCompatProv, draft.providers.openaiCompatModel) : [];
 
   return (
     <dialog
@@ -477,6 +483,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   setDraft((d) => ({
                     ...d,
                     orchestration: {
+                      ...d.orchestration,
                       nonBlockingMain: e.target.checked,
                       maxMainConcurrency: d.orchestration?.maxMainConcurrency ?? 4,
                       fastRouterMode: d.orchestration?.fastRouterMode !== false,
@@ -491,6 +498,61 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 10 }}>
             <div className="form-field">
+              <label>多代理编排模式（同步输入框二级菜单）</label>
+              <select
+                className="prism-select"
+                style={{ height: 34 }}
+                value={
+                  draft.orchestration?.enabled === false
+                    ? 'direct'
+                    : draft.orchestration?.subAgentModelMode === 'fixed'
+                      ? 'fixed'
+                      : 'auto_difficulty'
+                }
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setDraft((d) => ({
+                    ...d,
+                    orchestration: {
+                      ...d.orchestration,
+                      enabled: val !== 'direct',
+                      subAgentModelMode: val === 'fixed' ? 'fixed' : 'auto_difficulty',
+                    },
+                  }));
+                }}
+              >
+                <option value="auto_difficulty">自动编排 · 按任务难度分配子代理模型（推荐）</option>
+                <option value="fixed">固定编排 · 锁定指定子代理模型</option>
+                <option value="direct">关闭编排 · 单对话直答模式</option>
+              </select>
+            </div>
+            <div className="form-field">
+              <label>自动难度选型档位预设</label>
+              <select
+                className="prism-select"
+                style={{ height: 34 }}
+                value={draft.orchestration?.difficultyPreset || 'balanced'}
+                disabled={draft.orchestration?.enabled === false || draft.orchestration?.subAgentModelMode === 'fixed'}
+                onChange={(e) =>
+                  setDraft((d) => ({
+                    ...d,
+                    orchestration: {
+                      ...d.orchestration,
+                      difficultyPreset: e.target.value as 'balanced' | 'speed' | 'quality' | 'hybrid',
+                    },
+                  }))
+                }
+              >
+                <option value="balanced">均衡智能（简单低档 · 中等主力 · 复杂高推）</option>
+                <option value="speed">极致速度与省额优先</option>
+                <option value="quality">顶尖深度质量优先（高推/XHigh）</option>
+                <option value="hybrid">跨通道混编（AGY + Codex / Claude）</option>
+              </select>
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 10 }}>
+            <div className="form-field">
               <label>主对话最大并行任务数（超额自动排队）</label>
               <select
                 className="prism-select"
@@ -500,6 +562,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   setDraft((d) => ({
                     ...d,
                     orchestration: {
+                      ...d.orchestration,
                       nonBlockingMain: d.orchestration?.nonBlockingMain !== false,
                       maxMainConcurrency: Number(e.target.value) || 4,
                       fastRouterMode: d.orchestration?.fastRouterMode !== false,
@@ -525,6 +588,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   setDraft((d) => ({
                     ...d,
                     orchestration: {
+                      ...d.orchestration,
                       nonBlockingMain: d.orchestration?.nonBlockingMain !== false,
                       maxMainConcurrency: d.orchestration?.maxMainConcurrency ?? 4,
                       fastRouterMode: d.orchestration?.fastRouterMode !== false,
@@ -534,17 +598,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 }
               >
                 <option value="">跟随主对话默认模型（不额外覆盖）</option>
-                {(agyProv?.models || []).map((m) => (
-                  <option key={`fast-agy-${m}`} value={m}>
-                    Antigravity · {m}
+                {[agyProv, codexProv].map((p) => p && modelChoices(p, fastModel).map((v) => (
+                  <option key={`${p.id}-${v.label}`} value={v.model}>
+                    {p.id === 'codex' ? 'Codex' : 'Antigravity'} · {v.label}
                   </option>
-                ))}
-                {(codexProv?.models || []).map((m) => (
-                  <option key={`fast-codex-${m}`} value={m}>
-                    Codex · {m}
-                  </option>
-                ))}
+                )))}
               </select>
+              <ModelEffort provider={fastProvider} model={fastModel} title="快脑推理强度"
+                onChange={(m) => setDraft((d) => ({ ...d, orchestration: { ...d.orchestration, fastRouterModel: m } }))} />
             </div>
           </div>
 
@@ -777,58 +838,112 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <option value="antigravity">Google Antigravity (agy)</option>
               <option value="codex">ChatGPT / GPT Codex 订阅 (codex)</option>
               <option value="claude">Anthropic Claude Code CLI (claude)</option>
-              <option value="openai_compat">标准 OpenAI 兼容 API</option>
+              <option value="openai_compat">DGX / vLLM / 标准 OpenAI 兼容 API</option>
               <option value="simulator">本地零配额演示引擎</option>
             </select>
           </div>
           <div className="form-field">
-            <label>Antigravity 默认子对话模型</label>
-            <select
-              className="prism-select"
-              style={{ height: 34 }}
-              value={draft.providers.defaultSubModel}
+            <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+              <span>OpenAI 兼容 / vLLM 端点 URL</span>
+              <button
+                type="button"
+                className="prism-btn is-ghost"
+                style={{ height: 20, padding: '0 6px', fontSize: 10.5 }}
+                onClick={() =>
+                  setDraft((d) => ({
+                    ...d,
+                    providers: {
+                      ...d.providers,
+                      openaiCompatBaseUrl: 'http://100.70.147.11:8000/v1',
+                      openaiCompatApiKey: undefined,
+                      openaiCompatModel: 'Muse Glimmer 1.5 30B (High)',
+                    },
+                  }))
+                }
+              >
+                填入 DGX Spark · Glimmer 1.5
+              </button>
+            </label>
+            <input
+              type="text"
+              className="prism-input mono"
+              placeholder="http://127.0.0.1:8000/v1"
+              value={draft.providers.openaiCompatBaseUrl || ''}
               onChange={(e) =>
-                setDraft((d) => ({ ...d, providers: { ...d.providers, defaultSubModel: e.target.value } }))
+                setDraft((d) => ({
+                  ...d,
+                  providers: { ...d.providers, openaiCompatBaseUrl: e.target.value, openaiCompatApiKey: undefined },
+                }))
               }
-            >
-              {(agyProv?.models || [draft.providers.defaultSubModel]).map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
+            />
+          </div>
+          <div className="form-field">
+            <label>OpenAI 兼容 / vLLM 默认模型</label>
+            <input
+              type="text"
+              list="openai-compat-models-list"
+              className="prism-input"
+              placeholder="Muse Glimmer 1.5 30B"
+              value={modelFamily(draft.providers.openaiCompatModel || '')}
+              onChange={(e) => {
+                const label = e.target.value;
+                const next = compatChoices.find((v) => v.label === label)?.model || label;
+                setDraft((d) => ({ ...d, providers: { ...d.providers, openaiCompatModel: next } }));
+              }}
+            />
+            <ModelEffort provider={openaiCompatProv} model={draft.providers.openaiCompatModel} title="兼容模型推理强度"
+              onChange={(next) => setDraft((d) => ({ ...d, providers: { ...d.providers, openaiCompatModel: next } }))} />
+            <datalist id="openai-compat-models-list">
+              {compatChoices.map((v) => <option key={v.label} value={v.label} />)}
+            </datalist>
+          </div>
+          <div className="form-field">
+            <label>OpenAI 兼容 API Key（更换端点需重新填写）</label>
+            {draft.providers.openaiCompatKeyConfigured &&
+              draft.providers.openaiCompatBaseUrl === settings.providers.openaiCompatBaseUrl && (
+              <button type="button" className="prism-btn is-ghost"
+                onClick={() => setDraft(d => ({ ...d, providers: { ...d.providers,
+                  openaiCompatApiKey: d.providers.openaiCompatApiKey === '' ? undefined : '' } }))}>
+                {draft.providers.openaiCompatApiKey === '' ? '撤销清除' : '保存时清除已存密钥'}
+              </button>
+            )}
+            <input
+              type="password"
+              className="prism-input mono"
+              autoComplete="new-password"
+              placeholder={draft.providers.openaiCompatKeyConfigured &&
+                draft.providers.openaiCompatBaseUrl === settings.providers.openaiCompatBaseUrl &&
+                draft.providers.openaiCompatApiKey === undefined ? '已保存，留空保持不变' : '仅使用此端点专用密钥'}
+              value={draft.providers.openaiCompatApiKey || ''}
+              onChange={(e) =>
+                setDraft((d) => ({
+                  ...d,
+                  providers: { ...d.providers, openaiCompatApiKey: e.target.value },
+                }))
+              }
+            />
+          </div>
+          <div className="form-field">
+            <label>Antigravity 默认子对话模型</label>
+            <ModelSelect provider={agyProv} model={draft.providers.defaultSubModel} title="默认子对话"
+              onChange={(next) => setDraft((d) => ({
+                ...d,
+                providers: { ...d.providers, defaultSubModel: next },
+                ...(d.orchestration?.subAgentModelMode === 'fixed' &&
+                  (d.orchestration.subAgentProvider || d.providers.defaultSubProvider) === 'antigravity'
+                  ? { orchestration: { ...d.orchestration, subAgentModel: next } } : {}),
+              }))} />
           </div>
           <div className="form-field">
             <label>GPT 订阅 Codex 默认模型</label>
-            <select
-              className="prism-select"
-              style={{ height: 34 }}
-              value={draft.providers.defaultCodexModel}
-              onChange={(e) =>
-                setDraft((d) => ({ ...d, providers: { ...d.providers, defaultCodexModel: e.target.value } }))
-              }
-            >
-              {(codexProv?.models || [draft.providers.defaultCodexModel]).map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
+            <ModelSelect provider={codexProv} model={draft.providers.defaultCodexModel} title="Codex 默认模型"
+              onChange={(next) => setDraft((d) => ({ ...d, providers: { ...d.providers, defaultCodexModel: next } }))} />
           </div>
           <div className="form-field">
-            <label>Codex 推理强度</label>
-            <select
-              className="prism-select"
-              style={{ height: 34 }}
-              value={draft.providers.codexReasoningEffort}
-              onChange={(e) =>
-                setDraft((d) => ({ ...d, providers: { ...d.providers, codexReasoningEffort: e.target.value } }))
-              }
-            >
-              <option value="low">low（快速响应）</option>
-              <option value="medium">medium（均衡）</option>
-              <option value="high">high（深度思考）</option>
-            </select>
+            <EffortSliderBar brand="openai" mode={draft.theme.mode === 'dark' ? 'dark' : 'light'}
+              title="Codex 推理强度" activeKey={draft.providers.codexReasoningEffort}
+              levels={['low', 'medium', 'high'].map((key) => ({ key, label: key, modelName: key }))}
+              onSelect={({ key }) => setDraft((d) => ({ ...d, providers: { ...d.providers, codexReasoningEffort: key } }))} />
           </div>
           <div className="form-field">
             <label>LCM 原文尾部保留条数</label>

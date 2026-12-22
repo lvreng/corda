@@ -2,20 +2,18 @@
 
 <img src="./assets/corda.svg" alt="Corda Logo" width="88" height="88" />
 
-# Corda 2.0（铭弦）
+# Corda 2.1（铭弦）
 
-**永续单对话多智能体桌面 & 移动工作台 · 0-GPU 解耦后台引擎**
-
-*让所有对话、长期记忆、并行子代理、代码沙箱与远端算力，汇聚于一根永不断裂的弦。*
+**在桌面和手机上用一个主对话安排多个智能体，跟踪任务、审阅成果、继续未完成的工作。**
 
 <p>
   <a href="https://lvreng.github.io/corda/">
     <img src="https://img.shields.io/badge/🌐_在线宣传网页-Live_Showcase-2563EB?style=for-the-badge" alt="Live Showcase" />
   </a>
   <a href="https://github.com/lvreng/corda/actions/workflows/ci.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/lvreng/corda/ci.yml?branch=main&style=for-the-badge&label=E2E%2025%2F25" alt="CI Status" />
+    <img src="https://img.shields.io/github/actions/workflow/status/lvreng/corda/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI Status" />
   </a>
-  <img src="https://img.shields.io/badge/Version-2.0.0-7C3AED?style=for-the-badge" alt="Version 2.0.0" />
+  <img src="https://img.shields.io/badge/Version-2.1.0-7C3AED?style=for-the-badge" alt="Version 2.1.0" />
   <img src="https://img.shields.io/badge/Node.js-22%2B-16A34A?style=for-the-badge&logo=node.js&logoColor=white" alt="Node.js 22+" />
   <img src="https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge" alt="MIT License" />
 </p>
@@ -28,13 +26,35 @@
 
 ---
 
+## 从 2.0 到 2.1
+
+2.0 让你在一个主对话里调度多个智能体。**2.1 让你看清每个阶段在等谁、交了哪一版结果，以及从哪里继续。**
+
+以编写一份报告为例。两个智能体分别核对资料、分析数据，第三个负责汇总。如果数据分析需要复核，你只需处理这一步，已核对的资料可以直接沿用。等两项结果都就绪，写作助手会收到本轮对应的成果。
+
+| 使用场景 | 2.0 已有能力 | 2.1 的升级 |
+| --- | --- | --- |
+| 跟进多阶段任务 | 在主对话查看进度，在子对话查看详情 | **执行时间线**把同一轮任务放在一起，展开即可查看依赖、每次执行的模型、耗时和结果。桌面和手机都能回到原对话。 |
+| 继续长任务 | 后台守护进程让任务在关窗后继续运行 | **按阶段继续**。重启后恢复尚未执行的队列。符合条件的本地 Antigravity 任务超时后，可手动续接原会话或从头重试，保留历次执行记录。 |
+| 交接成果 | 等待前置任务完成后自动启动下一步 | **按成果版本交接**。下游引用本轮上游任务对应的结果，待复核的阶段保留在「待你拍板」。 |
+| 并行开发 | Git 工作树分开保存代码改动 | **从同一提交出发**。开启自动隔离后，同批新建的本地工作树共享起点，方便逐个比较实现、审阅差异和合并。 |
+| 选择模型 | 可接入多家模型，也能调整推理档位 | **型号和强度分开选**。Antigravity 目录可从本机刷新，同一型号只列一次。主对话与固定子代理可分别用滑条调整支持的档位。 |
+| 沿用已有对话 | 可通过脚本导入 Antigravity 历史 | **在桌面端预览并选择导入**。支持 Antigravity、Codex、Claude Code、Cursor 和本地文件，再次同步时跳过重复消息。 |
+| 长对话与移动访问 | 流式显示回复，支持从记忆库检索历史 | **减少重复传输和计算**。长回复分批发送新增内容，检索时复用已解码的向量，移动端按需加载界面。 |
+
+桌面端打开 **指挥中枢 → 执行时间线**，移动端打开 **任务 → 执行记录**。选择「查看流程」即可查看同一轮的主任务和子任务。
+
+![Corda 2.1 执行时间线示例，展示资料核对、数据分析和报告汇总的交接关系](./docs/images/corda-2.1-timeline.png)
+
+---
+
 ## 🌐 在线交互式宣传主页（Live Showcase）
 
 > **在线体验地址：[https://lvreng.github.io/corda/](https://lvreng.github.io/corda/)**（支持中/英双语切换、物理摆动原理图版、光学交互特效实验室与可拖动任务时间轴，源码位于 [`site/`](./site) 目录）
 
 <div align="center">
   <a href="https://lvreng.github.io/corda/">
-    <img src="./docs/images/showcase-hero.png" alt="Corda 2.0 在线宣传主页预览" width="100%" />
+    <img src="./docs/images/showcase-hero.png" alt="Corda 在线宣传主页预览" width="100%" />
   </a>
   <p><sub>点击上方预览图直达在线交互式宣传主页 · 基于 Lumine Editorial Motion 风格打造</sub></p>
 </div>
@@ -47,18 +67,18 @@
 主控中心保持 **1–2 句极简播报** 与双子座 WebGL2 光学流体动效；右侧输出舱将 **「最终产出结果」**（含 `CLI 确定性登记` 徽章、耗时/工具数/Token/记忆命中 **Trace 胶囊**、PreDeliver 质检与行级批注返工）与 **「过程产物」**、**「交互式 POSIX PTY」** 彻底分流。
 
 <div align="center">
-  <img src="./docs/images/corda-yolo-dark.png" alt="Corda 2.0 Obsidian Dark YOLO Cockpit" width="100%" />
+  <img src="./docs/images/corda-yolo-dark.png" alt="Corda Obsidian Dark YOLO Cockpit" width="100%" />
 </div>
 
-### 2. Corda 2.0 指挥中枢 & 无损记忆金字塔（深浅双主题）
+### 2. Corda 指挥中枢 & 无损记忆金字塔（深浅双主题）
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="./docs/images/corda-v2-hub.png" alt="Corda 2.0 指挥中枢与沙箱遥测 HUD" width="100%" />
-      <p align="center"><sub><b>Corda 2.0 指挥中枢</b>：统一「待你拍板」、Cron 定时自动化、SSH 算力主机与严格沙箱 <code>sandboxed-ui</code> GPU/雷达实时 HUD</sub></p>
+      <img src="./docs/images/corda-v2-hub.png" alt="Corda 指挥中枢与沙箱遥测 HUD" width="100%" />
+      <p align="center"><sub><b>Corda 指挥中枢</b>：统一「待你拍板」、Cron 定时自动化、SSH 算力主机与严格沙箱 <code>sandboxed-ui</code> GPU/雷达实时 HUD</sub></p>
     </td>
     <td width="50%" valign="top">
-      <img src="./docs/images/corda-memory-light.png" alt="Corda 2.0 晶曜浅色与无损记忆中枢" width="100%" />
+      <img src="./docs/images/corda-memory-light.png" alt="Corda 晶曜浅色与无损记忆中枢" width="100%" />
       <p align="center"><sub><b>晶曜浅色 · 记忆中枢 & LCM</b>：Letta Core Memory、冲突取代链、中英混合语义向量 + FTS5 无损回溯</sub></p>
     </td>
   </tr>
@@ -66,11 +86,9 @@
 
 ---
 
-## 💡 为什么选择 Corda 2.0？
+## 💡 Corda 适合哪些场景？
 
-传统 AI 编程与对话工具面临四大痛点：**窗口越多越乱**、**上下文越长越忘**、**多任务并行互相踩文件**、**关闭桌面界面任务就中断**。Corda 2.0 用一套零外部数据库依赖的本地优先架构一次性解决：
-
-| 常见痛点 | Corda 2.0 的系统级解法 |
+| 常见痛点 | Corda 的系统级解法 |
 | :--- | :--- |
 | 几十个聊天窗口来回翻找，进度失控 | **永续单入口主控 + 统一「待你拍板」收件箱**：所有任务在一个主控入口下达，自动拆发分类子对话；所有阻塞确认、PTY 输入、待合并分支与技能草稿集中呈现，桌面端与手机端实时同步 |
 | 上下文爆掉后丢失关键参数与早期决定 | **Letta + Lossless-Claw 无损摘要金字塔**：SQLite WAL 永久保留 100% 原始消息，超长对话自动折叠为多层 DAG 摘要，结合 **中英混合语义向量 + CJK FTS5** 随时无损还原原文 |
@@ -80,7 +98,7 @@
 
 ---
 
-## 🔥 Corda 2.0 核心特性全景
+## 🔥 Corda 核心特性全景
 
 <details open>
 <summary><b>🏛️ 1. 解耦无头引擎 <code>cordad</code> 与自驱命令行 <code>corda</code> CLI</b></summary>
@@ -104,7 +122,7 @@
 <details open>
 <summary><b>⚡ 3. 生产级工程闭环（Worktree · 行级批注 · Design Mode · 交互式 PTY）</b></summary>
 
-- **生产级 Git Worktree 沙箱**：外部隔离目录防系统盘占满，自动读取 `.corda.yaml` / `.corda.json` / `orca.yaml` 软链共享依赖目录并运行初始化脚本，支持 `keepWhenUntracked` 防误删清理预检。
+- **生产级 Git Worktree 沙箱**：外部隔离目录防系统盘占满，可通过 `.corda.yaml` / `.corda.json` / `orca.yaml` 配置依赖共享与可选的初始化脚本，支持 `keepWhenUntracked` 防误删清理预检。
 - **Diff & 报告行级审阅批注**：在代码 Diff 或全屏最终报告中点击任意行号写下修改意见，一键「打包 N 条批注发回返工」，由子对话精准定向修正。
 - **沙箱网页 Design Mode 元素拾取器**：预览生成的 HTML 页面时开启 Design Mode（严格 `sandbox allow-scripts` + `connect-src 'none'` 隔离），点击任意页面元素即提取 CSS 选择器、尺寸与计算样式，一键直传对话定向修改。
 - **可重连交互式 POSIX PTY Host**：零原生 C++ ABI 依赖（`pty-helper.py` + `pty-engine.mjs`），64 KB 滚动缓冲热重连、`SIGWINCH` 自适应窗口、自动探测 `[y/N]` 等待确认提示并上报「待你拍板」。
@@ -195,7 +213,7 @@ npm --prefix web install
 npm run build:web
 ```
 
-### 2. 启动 Corda 2.0
+### 2. 启动 Corda
 
 ```bash
 # 方式 A：一键启动无边框 Electron 桌面应用（自动拉起/附着 cordad 无头守护进程）
@@ -230,11 +248,27 @@ agy mcp add corda -- node "$(pwd)/mcp/prismclaw-mcp.mjs"
 codex mcp add corda -- node "$(pwd)/mcp/prismclaw-mcp.mjs"
 ```
 
-### 4. 本地预览宣传网页 & 运行全量验收测试
+### 4. 选择模型和推理强度
+
+在桌面端打开「设置 → 重新检测」，或在移动端的模型面板点击「刷新模型」，即可从本机 `agy models` 更新 Antigravity 目录。每个型号只列一次。选中后，用滑条调整该型号支持的推理档位，也可以使用方向键、Home 和 End。只有一个档位时隐藏滑条。自动编排可根据任务难度选型。
+
+### 5. 查看执行记录和继续任务
+
+打开「执行时间线」，选择任务查看历次结果。符合条件的本地 Antigravity 任务可选择「继续上次会话」，沿用原模型和工作区。需要重新开始时选择「从头重试」。两项操作都需要手动确认，可能消耗模型额度。确认前请先核对已生成的文件和已提交的作业。
+
+「待你拍板」汇总需要处理的任务。标为已阅只会清除提醒，后续任务仍会等待上游交付。已有对话会保留，执行历史从升级后开始记录。
+
+### 6. 本地预览与测试
 
 ```bash
-# 运行全部 25 项隔离环境端到端测试（自动在临时目录建库，不污染正式数据）
+# 构建 Web 后运行 26 项端到端测试，数据库位于临时目录
+npm run build:web
 npm test
+
+# 独立回归测试使用临时 HOME、Git 仓库、SQLite 和本机模拟接口
+npm run test:regression
+# 追加流式传输量及向量检索基准
+npm run bench
 
 # 本地预览或构建宣传网页（源码位于 site/）
 npm --prefix site install
@@ -258,6 +292,8 @@ npm --prefix site run dev      # 默认 http://127.0.0.1:4320
 
 ## 🔒 安全与零信任设计
 
+OpenAI 兼容接口使用设置中保存的端点和专用密钥。新安装默认关闭工作树初始化脚本，默认共享目录不包含 `.env`。已有工作树配置继续生效。
+
 - **本地 API CSRF / Origin 硬防线**：本机 `127.0.0.1` 变更型接口强制校验每会话随机 `X-Corda-Token` 并拦截跨域 `Origin` 与 `Sec-Fetch-Site: cross-site`。
 - **远端零信任配对**：远端设备仅允许通过 5 分钟一次性 8 位配对码兑换 256-bit 哈希设备令牌（默认禁用远端 Shell 与 PTY 执行，严禁远端关闭守护进程，支持电脑端一键即时吊销）。
 - **沙箱内容隔离**：HTML 交互预览与 `sandboxed-ui` 扩展组件统一强制 `sandbox allow-scripts` + `connect-src 'none'` 响应头；`trusted-worker` 扩展需用户显式核准 SHA-256 目录指纹（`ap2-*`）。
@@ -270,7 +306,7 @@ npm --prefix site run dev      # 默认 http://127.0.0.1:4320
 ```text
 corda/
 ├── bin/
-│   └── corda.mjs                  # Corda 2.0 自驱 CLI（14 命令 + agent-context）
+│   └── corda.mjs                  # Corda 自驱 CLI（14 命令 + agent-context）
 ├── desktop/
 │   ├── main.mjs                   # Electron 无边框主进程（附着 cordad + 托盘/通知）
 │   └── preload.cjs                # 安全上下文桥接
@@ -291,10 +327,11 @@ corda/
 │   ├── remote-engine.mjs          # Tailscale / VPS 零信任手机配对与设备管理
 │   └── skills-engine.mjs          # 本地多源 SKILL.md 扫描与 Hermes 自动蒸馏
 ├── web/                           # React 19 + TypeScript + Vite 桌面与移动 PWA/Capacitor 前端
-├── site/                          # Corda 2.0 在线交互式宣传主页（GitHub Pages 自动部署）
+├── site/                          # Corda 在线交互式宣传主页（GitHub Pages 自动部署）
 ├── mcp/                           # 标准 MCP Server 桥接外部 CLI Agent
 └── scripts/
-    ├── test-e2e.mjs               # 25 项端到端自动化验收测试套件
+    ├── test-e2e.mjs               # 26 项端到端自动化验收测试套件
+    ├── test-regression.mjs        # 运行隔离回归检查及可选基准测试
     └── build-android-apk.sh       # Capacitor Android 签名 APK 一键构建脚本
 ```
 
@@ -306,7 +343,7 @@ corda/
 
 <div align="center">
   <br />
-  <a href="https://lvreng.github.io/corda/"><strong>🌐 立即浏览 Corda 2.0 在线交互式宣传主页 →</strong></a>
+  <a href="https://lvreng.github.io/corda/"><strong>🌐 立即浏览 Corda 在线交互式宣传主页 →</strong></a>
   <br /><br />
   <sub>如果 Corda 对你的多智能体工作流有所帮助，欢迎点亮右上角的 ⭐ Star 支持！</sub>
 </div>

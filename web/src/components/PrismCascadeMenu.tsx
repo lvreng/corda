@@ -16,6 +16,7 @@ export interface CascadeMenuItem {
   label?: string;
   sublabel?: string;
   badge?: string;
+  badgeTone?: 'default' | 'primary' | 'emerald' | 'amber' | 'violet';
   kbd?: string;
   icon?: React.ReactNode;
   swatch?: string;
@@ -26,8 +27,10 @@ export interface CascadeMenuItem {
   keepOpenOnSelect?: boolean;
   onSelect?: () => void;
   children?: CascadeMenuItem[];
+  header?: React.ReactNode;
   footer?: React.ReactNode;
   submenuWidth?: number;
+  submenuMaxWidth?: number;
 }
 
 export interface AnchorRectLike {
@@ -61,8 +64,8 @@ interface OpenSubRefState {
 
 const VIEWPORT_PAD = 10;
 const SUBMENU_GAP = 8;
-const HOVER_OPEN_MS = 48;
-const HOVER_SWITCH_CLOSE_MS = 155;
+const HOVER_OPEN_MS = 34;
+const HOVER_SWITCH_CLOSE_MS = 180;
 
 function estimatePanelHeight(items: CascadeMenuItem[], hasHeader: boolean, hasFooter: boolean): number {
   let h = 12;
@@ -244,26 +247,37 @@ const CascadeMenuLevel: React.FC<MenuPanelProps> = ({
     const el = panelRef.current;
     registerPanelEl(el);
     if (!el) return;
-    const r = el.getBoundingClientRect();
-    const next = clampPanelPos(
-      { width: r.width, height: r.height },
-      anchorRect,
-      level,
-      placement,
-      isPoint,
-      preferredCascadeDir
-    );
-    setPos((prev) => {
-      if (
-        Math.abs(prev.left - next.left) < 1 &&
-        Math.abs(prev.top - next.top) < 1 &&
-        prev.dir === next.dir
-      ) {
-        return prev;
-      }
-      return next;
-    });
-    return () => registerPanelEl(null);
+    // Adding a second effort slider changes the height without changing row count.
+    const place = () => {
+      // Use unscaled layout box (offsetWidth/offsetHeight) so entrance scale animation never skews clamping or L1<->L2 gap!
+      const w = el.offsetWidth || el.getBoundingClientRect().width;
+      const h = el.offsetHeight || el.getBoundingClientRect().height;
+      const next = clampPanelPos(
+        { width: w, height: h },
+        anchorRect,
+        level,
+        placement,
+        isPoint,
+        preferredCascadeDir
+      );
+      setPos((prev) => {
+        if (
+          Math.abs(prev.left - next.left) < 1 &&
+          Math.abs(prev.top - next.top) < 1 &&
+          prev.dir === next.dir
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      registerPanelEl(null);
+    };
   }, [anchorRect, level, placement, preferredCascadeDir, isPoint, items.length, registerPanelEl]);
 
   // Live lookup of open submenu item so dynamic checkmarks/badges stay fresh without closing!
@@ -288,14 +302,15 @@ const CascadeMenuLevel: React.FC<MenuPanelProps> = ({
         openTimerRef.current = 0;
       }
       const r = rowEl.getBoundingClientRect();
+      const pr = panelRef.current?.getBoundingClientRect();
       setOpenSub({
         itemId: item.id,
         anchorRect: {
-          left: r.left,
+          left: pr ? pr.left : r.left,
           top: r.top,
-          right: r.right,
+          right: pr ? pr.right : r.right,
           bottom: r.bottom,
-          width: r.width,
+          width: pr ? pr.width : r.width,
           height: r.height,
         },
       });
@@ -449,7 +464,11 @@ const CascadeMenuLevel: React.FC<MenuPanelProps> = ({
                   <span className="prism-menu-label">{item.label}</span>
                   {item.sublabel && <span className="prism-menu-sublabel">{item.sublabel}</span>}
                 </span>
-                {item.badge && <span className="prism-menu-badge">{item.badge}</span>}
+                {item.badge && (
+                  <span className={`prism-menu-badge ${item.badgeTone && item.badgeTone !== 'default' ? `is-${item.badgeTone}` : ''}`}>
+                    {item.badge}
+                  </span>
+                )}
                 {item.kbd && <kbd className="prism-menu-kbd">{item.kbd}</kbd>}
                 {(item.checked || (item.selected && !hasChildren)) && (
                   <span className="prism-menu-check" aria-hidden="true">
@@ -480,9 +499,10 @@ const CascadeMenuLevel: React.FC<MenuPanelProps> = ({
           preferredCascadeDir={nextCascadeDir}
           isPoint={false}
           variant={variant}
+          header={openSubItem.header}
           footer={openSubItem.footer}
           minWidth={openSubItem.submenuWidth || 216}
-          maxWidth={320}
+          maxWidth={openSubItem.submenuMaxWidth || 344}
           closing={closing}
           ariaLabel={openSubItem.label}
           onCloseAll={onCloseAll}

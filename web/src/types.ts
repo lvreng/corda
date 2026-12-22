@@ -71,6 +71,13 @@ export interface MessageAction {
   priority?: string;
   provider?: string;
   model?: string;
+  difficulty?: 'simple' | 'medium' | 'complex';
+  difficulty_label?: string;
+  routing_mode?: 'auto_difficulty' | 'fixed';
+  routing_source?: string;
+  routing_reason?: string;
+  recommended_provider?: string;
+  recommended_model?: string;
   prompt?: string;
   memory_id?: string;
   supersedes_id?: string | null;
@@ -295,6 +302,8 @@ export interface ProviderInfo {
   version: string | null;
   status_text: string;
   login_command: string | null;
+  catalog_source?: 'cli' | 'cache' | 'builtin';
+  catalog_updated_at?: string | null;
   models: string[];
   default_model: string;
 }
@@ -333,7 +342,8 @@ export interface AppSettings {
     quotaFailoverThresholdPct?: number;
     failoverChain?: string[];
     openaiCompatBaseUrl: string;
-    openaiCompatApiKey: string;
+    openaiCompatApiKey?: string;
+    openaiCompatKeyConfigured?: boolean;
     openaiCompatModel: string;
   };
   worktree?: {
@@ -365,6 +375,11 @@ export interface AppSettings {
     autoRouteArtifacts?: boolean;
   };
   orchestration?: {
+    enabled?: boolean;
+    subAgentModelMode?: 'auto_difficulty' | 'fixed';
+    subAgentProvider?: string;
+    subAgentModel?: string;
+    difficultyPreset?: 'balanced' | 'speed' | 'quality' | 'hybrid';
     nonBlockingMain?: boolean;
     maxMainConcurrency?: number;
     fastRouterMode?: boolean;
@@ -842,7 +857,11 @@ export interface DesignPickPayload {
 
 export interface NeedsYouItem {
   id: string;
-  kind: 'clarification' | 'pty_input' | 'worktree_merge' | 'skill_draft' | 'review_annotations';
+  task_id?: string;
+  workflow_id?: string;
+  attempt_id?: string;
+  can_retry?: boolean;
+  kind: 'task_review' | 'clarification' | 'pty_input' | 'worktree_merge' | 'skill_draft' | 'review_annotations';
   priority: 'high' | 'medium' | 'low';
   title: string;
   subtitle: string;
@@ -856,6 +875,38 @@ export interface NeedsYouItem {
   diff_stats?: { files: number; insertions: number; deletions: number };
   payload?: ClarificationPayload;
   created_at: string;
+}
+
+export interface ExecutionAttempt {
+  id: string;
+  attempt_no: number;
+  status: string;
+  detail: string;
+  provider: string;
+  model: string;
+  host: string;
+  started_at: string;
+  finished_at: string | null;
+  result_message_id: string | null;
+}
+
+export interface ExecutionTask {
+  id: string;
+  workflow_id: string;
+  thread_id: string;
+  parent_task_id: string | null;
+  title: string;
+  thread_title: string;
+  status: string;
+  active_attempt_id: string | null;
+  note?: string;
+  acknowledged_at: string | null;
+  can_retry: boolean;
+  can_resume?: boolean;
+  created_at: string;
+  updated_at: string;
+  dependencies: Record<string, string | null>;
+  attempts: ExecutionAttempt[];
 }
 
 export interface NeedsYouInbox {
@@ -1044,4 +1095,64 @@ export interface HostTelemetrySnapshot {
   sub_threads: number;
   needs_you: number;
   nodes: Array<{ id: string; title: string; running: boolean; status: string }>;
+}
+
+export type ExternalAgentSourceId = 'antigravity' | 'codex' | 'claude' | 'cursor' | 'file';
+
+export interface ExternalAgentSourceMeta {
+  id: ExternalAgentSourceId;
+  label: string;
+  badge: string;
+  color: string;
+  defaultProvider: string;
+  description: string;
+  count: number;
+}
+
+export interface ExternalConversationPreview {
+  source: Exclude<ExternalAgentSourceId, 'file'>;
+  source_label: string;
+  source_badge: string;
+  source_color: string;
+  external_id: string;
+  file_path?: string;
+  title: string;
+  preview: string;
+  cwd: string;
+  model: string;
+  message_count: number;
+  created_at: string;
+  updated_at: string;
+  suggested_category: string;
+  already_imported: boolean;
+  corda_thread_id: string;
+  imported_message_count: number;
+}
+
+export interface DiscoverImportsResponse {
+  sources: ExternalAgentSourceMeta[];
+  counts: Record<string, number>;
+  total: number;
+  items: ExternalConversationPreview[];
+}
+
+export interface ImportRunResultItem {
+  ok: boolean;
+  source: string;
+  external_id: string;
+  is_new?: boolean;
+  thread?: ThreadItem;
+  inserted_messages?: number;
+  total_messages?: number;
+  memory_id?: string | null;
+  error?: string;
+}
+
+export interface ImportRunResponse {
+  ok: boolean;
+  imported_count: number;
+  failed_count: number;
+  total_inserted_messages: number;
+  results: ImportRunResultItem[];
+  error?: string;
 }

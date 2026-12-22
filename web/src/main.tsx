@@ -1,9 +1,9 @@
 import React, { Suspense } from 'react';
 import ReactDOM from 'react-dom/client';
-import { App } from './App';
 import { isNativeMobileApp } from './mobile/nativeRuntime';
 import './styles/obsidian-prism.css';
 
+const App = React.lazy(() => import('./App').then((m) => ({ default: m.App })));
 const MobileApp = React.lazy(() =>
   import('./mobile/MobileApp').then((m) => ({ default: m.MobileApp }))
 );
@@ -42,27 +42,23 @@ const isMobileRoute = shouldLaunchMobileApp();
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    {isMobileRoute ? (
-      <Suspense
-        fallback={
-          <div
-            style={{
-              minHeight: '100dvh',
-              display: 'grid',
-              placeItems: 'center',
-              background: 'var(--bg-canvas, #0B0D14)',
-              color: 'var(--fg-1, #EEF3FC)',
-              fontSize: 14,
-            }}
-          >
-            正在加载 Corda 移动主控…
-          </div>
-        }
-      >
-        <MobileApp />
-      </Suspense>
-    ) : (
-      <App />
-    )}
+    <Suspense
+      fallback={
+        <div
+          style={{
+            minHeight: '100dvh',
+            display: 'grid',
+            placeItems: 'center',
+            background: 'var(--bg-canvas, #0B0D14)',
+            color: 'var(--fg-1, #EEF3FC)',
+            fontSize: 14,
+          }}
+        >
+          正在加载 Corda…
+        </div>
+      }
+    >
+      {isMobileRoute ? <MobileApp /> : <App />}
+    </Suspense>
   </React.StrictMode>
 );

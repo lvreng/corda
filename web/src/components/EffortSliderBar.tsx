@@ -17,6 +17,7 @@ export interface EffortLevelOption {
 }
 
 interface EffortSliderBarProps {
+  title?: string;
   brand: ModelBrand;
   levels: EffortLevelOption[];
   activeKey: string;
@@ -74,15 +75,15 @@ function detentTargetIndex(currentIndex: number, ptrPct: number, count: number):
 
 export const EffortSliderBar: React.FC<EffortSliderBarProps> = ({
   brand,
+  title = '推理强度',
   levels,
   activeKey,
   mode,
   onSelect,
 }) => {
-  const activeIdx = Math.max(
-    0,
-    levels.findIndex((l) => l.key === activeKey)
-  );
+  const [preview, setPreview] = useState<number | null>(null);
+  const activeIdx = preview !== null && preview < levels.length
+    ? preview : Math.max(0, levels.findIndex((l) => l.key === activeKey));
   const count = levels.length;
   const targetPct = count > 1 ? activeIdx / (count - 1) : 1;
 
@@ -219,7 +220,7 @@ export const EffortSliderBar: React.FC<EffortSliderBarProps> = ({
 
   const handlePointer = (clientX: number, immediate: boolean) => {
     const tr = trackRef.current;
-    if (!tr || count <= 1) return;
+    if (!tr || count <= 1) return activeIdx;
     const r = tr.getBoundingClientRect();
     const pad = 14;
     const usable = Math.max(1, r.width - pad * 2);
@@ -227,10 +228,8 @@ export const EffortSliderBar: React.FC<EffortSliderBarProps> = ({
     const nextIdx = immediate
       ? Math.round(pct * (count - 1))
       : detentTargetIndex(activeIdx, pct, count);
-    const opt = levels[nextIdx];
-    if (opt && opt.key !== activeKey) {
-      onSelect(opt);
-    }
+    setPreview(nextIdx);
+    return nextIdx;
   };
 
   const fillCss = `calc(14px + (100% - 28px) * ${displayPct.toFixed(4)})`;
@@ -244,7 +243,7 @@ export const EffortSliderBar: React.FC<EffortSliderBarProps> = ({
       onClick={(e) => e.stopPropagation()}
     >
       <div className="ces-ag-effort-head">
-        <span className="ces-ag-effort-title">推理深度 · Effort</span>
+        <span className="ces-ag-effort-title">{title}</span>
         <span
           key={glowTick}
           className={`ces-ag-effort-value ${glowTick > 0 ? 'is-glowing ces-text-rise' : ''}`}
@@ -276,7 +275,8 @@ export const EffortSliderBar: React.FC<EffortSliderBarProps> = ({
           ref={trackRef}
           className="ces-track"
           role="slider"
-          aria-label="推理深度滑条"
+          aria-label={title}
+          style={{ touchAction: 'none' }}
           aria-valuemin={0}
           aria-valuemax={Math.max(0, count - 1)}
           aria-valuenow={activeIdx}
@@ -294,16 +294,23 @@ export const EffortSliderBar: React.FC<EffortSliderBarProps> = ({
             handlePointer(e.clientX, false);
           }}
           onPointerUp={(e) => {
-            if (!dragging) return;
+            if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+            const chosen = levels[preview ?? handlePointer(e.clientX, true)];
+            setPreview(null);
             setDragging(false);
+            if (chosen && chosen.key !== activeKey) onSelect(chosen);
             try {
               (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
             } catch {
               // ignore
             }
           }}
+          onLostPointerCapture={() => { setDragging(false); setPreview(null); }}
           onKeyDown={(e) => {
-            if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+            if (e.key === 'Home' || e.key === 'End') {
+              e.preventDefault();
+              onSelect(levels[e.key === 'Home' ? 0 : count - 1]);
+            } else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
               e.preventDefault();
               const next = levels[Math.min(count - 1, activeIdx + 1)];
               if (next) onSelect(next);

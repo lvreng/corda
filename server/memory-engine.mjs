@@ -12,6 +12,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { agyModelName, agyEffort } from './agy-models.mjs';
+import { withdrawExecutions } from './execution-engine.mjs';
 import { getDb, getSettings, MEMORY_MIRROR_DIR, MEMORY_CATEGORIES } from './db.mjs';
 import {
   buildFtsQuery,
@@ -20,7 +22,7 @@ import {
   redactSecrets,
   tokenizeForIndex,
 } from './tokenizer.mjs';
-import { broadcastEvent, recordCollabEvent, safeJson } from './events.mjs';
+import { atomicWrite, broadcastEvent, recordCollabEvent, safeJson } from './events.mjs';
 import {
   backfillMemoryVectors,
   deleteEntityVector,
@@ -253,6 +255,12 @@ export function classifyTextCategory(text) {
 // Threads (Main Perpetual Thread + Categorized Sub-Threads)
 // ============================================================================
 
+function threadSelection(row) {
+  if (row.provider !== 'antigravity') return row;
+  const model = agyModelName(row.model);
+  return { ...row, model, effort: agyEffort(model) || row.effort };
+}
+
 function hydrateThread(row) {
   if (!row) return null;
   const db = getDb();
@@ -262,7 +270,7 @@ function hydrateThread(row) {
     .prepare(`SELECT COUNT(*) AS c FROM memories WHERE source_thread_id = ? AND status = 'active'`)
     .get(row.id)?.c || 0;
   return {
-    ...row,
+    ...threadSelection(row),
     tags: safeJson(row.tags_json, []),
     enabled_skills: safeJson(row.enabled_skills_json, []),
     depends_on: safeJson(row.depends_on_json, []),
@@ -300,7 +308,7 @@ export function listThreads({ includeArchived = false } = {}) {
       .map((r) => [r.source_thread_id, Number(r.c || 0)])
   );
   return rows.map((row) => ({
-    ...row,
+    ...threadSelection(row),
     tags: safeJson(row.tags_json, []),
     enabled_skills: safeJson(row.enabled_skills_json, []),
     depends_on: safeJson(row.depends_on_json, []),
@@ -370,7 +378,7 @@ export function createSubThread({
   const finalPriority = priority || auto.priority;
   const finalTags = Array.isArray(tags) && tags.length > 0 ? tags : auto.tags;
   const finalProvider = provider || settings.providers.defaultSubProvider || 'antigravity';
-  const finalModel =
+  const requestedModel =
     model ||
     (finalProvider === 'codex'
       ? settings.providers.defaultCodexModel
@@ -379,6 +387,7 @@ export function createSubThread({
         : finalProvider === 'openai_compat'
           ? settings.providers.openaiCompatModel
           : settings.providers.defaultSubModel);
+  const finalModel = finalProvider === 'antigravity' ? agyModelName(requestedModel) : requestedModel;
 
   const catObj = findCategory(finalCategory);
 
@@ -401,7 +410,7 @@ export function createSubThread({
     JSON.stringify(finalTags.slice(0, 8)),
     finalProvider,
     finalModel,
-    effort || 'medium',
+    (finalProvider === 'antigravity' && agyEffort(finalModel)) || effort || 'medium',
     working_dir || process.cwd(),
     JSON.stringify(Array.isArray(depends_on) ? [...new Set(depends_on.map(String).filter(Boolean))] : []),
     JSON.stringify(handoff_payload && typeof handoff_payload === 'object' ? handoff_payload : {}),
@@ -491,6 +500,12 @@ export function updateThread(threadId, patch = {}) {
     token_saved: patch.token_saved !== undefined ? Number(patch.token_saved) : existing.token_saved,
     last_activity_at: patch.touchActivity ? now : existing.last_activity_at,
   };
+  if (next.provider === 'antigravity' && (patch.model !== undefined || patch.provider !== undefined)) {
+    next.model = agyModelName(next.model);
+    next.effort = agyEffort(next.model) || next.effort;
+  } else if (next.provider !== existing.provider && patch.effort === undefined) {
+    next.effort = next.provider === 'codex' ? getSettings().providers.codexReasoningEffort : 'medium';
+  }
 
   db.prepare(`
     UPDATE threads SET
@@ -981,26 +996,8 @@ export function lcmGrep(
     const settings = getSettings(db);
     if (settings.sleepTime?.hybridVectorRecall !== false) {
       backfillMemoryVectors(60);
-      let vecHits = vectorSearchMemories(q, { limit: lim * 2, minScore: 0.22, dbOverride: db });
-      if (category) vecHits = vecHits.filter((h) => h.row.category === category);
-      if (domain) vecHits = vecHits.filter((h) => h.row.domain === domain);
-      if (vecHits.length > 0) {
-        const threadMetaMap = new Map(
-          db.prepare(`SELECT id, title, category FROM threads`).all().map((t) => [t.id, t])
-        );
-        const enrichedVec = vecHits.map((h) => {
-          const st = h.row.source_thread_id ? threadMetaMap.get(h.row.source_thread_id) : null;
-          return {
-            ...h,
-            row: {
-              ...h.row,
-              source_thread_title: st?.title || null,
-              source_thread_category: st?.category || null,
-            },
-          };
-        });
-        rows = fuseHybridMemoryResults(rows, enrichedVec, { limit: lim });
-      }
+      const vecHits = vectorSearchMemories(q, { limit: lim * 2, minScore: 0.22, dbOverride: db, category, domain });
+      if (vecHits.length) rows = fuseHybridMemoryResults(rows, vecHits, { limit: lim });
     }
 
     result.memories = rows.map(hydrateMemory);
@@ -1709,7 +1706,17 @@ export function syncMarkdownMirror() {
 
     for (const catMeta of MEMORY_CATEGORIES) {
       const items = byCat.get(catMeta.key) || [];
-      if (items.length === 0) continue;
+      if (items.length === 0) {
+        // When the last memory leaves a category, clear only our generated mirror.
+        const file = path.join(MEMORY_MIRROR_DIR, 'topics', `${catMeta.key}.md`);
+        if (fs.existsSync(file) && fs.lstatSync(file).isFile() &&
+            !getDb().prepare("SELECT 1 FROM memories WHERE category=? AND status='active' LIMIT 1").get(catMeta.key)) {
+          const prefix = `# ${catMeta.label} (${catMeta.key})\n> Auto-synced: `;
+          const old = fs.readFileSync(file, 'utf8');
+          if (old.startsWith(prefix) && old.includes('\n## ')) fs.writeFileSync(file, prefix + now + '\n');
+        }
+        continue;
+      }
       lines.push(`### ${catMeta.label} (\`${catMeta.key}\`)`);
       for (const m of items.slice(0, 15)) {
         lines.push(`- \`${m.id}\` ${m.pinned ? '📌 ' : ''}**${m.title}** [${m.domain}] (${m.tags.slice(0, 4).join(', ')})`);
@@ -1995,43 +2002,60 @@ export function rewindThreadToMessage(threadId, toMessageId) {
     .get(threadId, toMessageId);
   if (!pivot) throw new Error(`未找到回溯锚点消息：${toMessageId}`);
 
-  const trimmed = db
-    .prepare(`SELECT id, seq, role, content, created_at FROM messages WHERE thread_id = ? AND seq > ? ORDER BY seq ASC`)
-    .all(threadId, pivot.seq);
+  const archivedMemories = [];
+  const { trimmed, cp } = atomicWrite(() => {
+    const rows = db.prepare(`SELECT * FROM messages WHERE thread_id = ? AND seq > ? ORDER BY seq`)
+      .all(threadId, pivot.seq);
+    if (!rows.length) return { trimmed: rows, cp: null };
 
-  if (trimmed.length === 0) {
-    return { thread, rewound_count: 0, checkpoint: null };
-  }
-
-  // Save full lossless backup snapshot of rewound tail in `thread_checkpoints` before trimming active timeline
-  const cp = createThreadCheckpoint(threadId, {
-    messageId: pivot.id,
-    messageSeq: pivot.seq,
-    label: `回溯快照（保留被撤回的 ${trimmed.length} 条消息）`,
-    meta: {
-      kind: 'rewind_backup',
-      archived_messages: trimmed.map((m) => ({
-        id: m.id,
-        seq: m.seq,
-        role: m.role,
-        content: m.content.slice(0, 6000),
-        created_at: m.created_at,
-      })),
-    },
+    const removed = new Set(rows.map(m => m.id));
+    // Invalidate only summaries touching the removed tail, including all ancestors.
+    const invalid = db.prepare(`
+      WITH RECURSIVE affected(id) AS (
+        SELECT sm.summary_id FROM summary_messages sm JOIN messages m ON sm.message_id = m.id
+        WHERE m.thread_id = ? AND m.seq > ?
+        UNION
+        SELECT p.parent_summary_id FROM summary_parents p JOIN affected a ON p.child_summary_id = a.id
+      ) SELECT id FROM affected`).all(threadId, pivot.seq);
+    const summaryIds = new Set(invalid.map(s => s.id));
+    for (const row of db.prepare(`SELECT id, source_summary_id, source_message_ids_json
+        FROM memories WHERE status = 'active' AND source_thread_id = ?`).all(threadId)) {
+      const sources = safeJson(row.source_message_ids_json, []);
+      if (summaryIds.has(row.source_summary_id) || (Array.isArray(sources) && sources.some(id => removed.has(id)))) {
+        archivedMemories.push(row.id);
+        db.prepare("UPDATE memories SET status='archived' WHERE id=?").run(row.id);
+        db.prepare("UPDATE memories_fts SET status='archived' WHERE memory_id=?").run(row.id);
+      }
+    }
+    const checkpoint = createThreadCheckpoint(threadId, {
+      messageId: pivot.id, messageSeq: pivot.seq,
+      label: `回溯快照（保留被撤回的 ${rows.length} 条消息）`,
+      meta: {
+        kind: 'rewind_backup',
+        archived_messages: rows.map(({meta_json, ...m}) => ({...m, meta: safeJson(meta_json, {})})),
+        archived_memory_ids: archivedMemories,
+        previous_fold_summary: thread.fold_summary,
+      },
+    });
+    const clearLink = db.prepare('UPDATE messages SET compacted_into_summary_id=NULL WHERE thread_id=? AND compacted_into_summary_id=?');
+    const delSummaryFts = db.prepare('DELETE FROM summaries_fts WHERE summary_id=?');
+    const delSummary = db.prepare('DELETE FROM summaries WHERE id=? AND thread_id=?');
+    for (const id of summaryIds) {
+      clearLink.run(threadId, id);
+      delSummaryFts.run(id);
+      delSummary.run(id, threadId);
+    }
+    db.prepare(`DELETE FROM messages_fts WHERE thread_id=? AND msg_id IN
+      (SELECT id FROM messages WHERE thread_id=? AND seq>?)`).run(threadId, threadId, pivot.seq);
+    withdrawExecutions(db, threadId, pivot.seq);
+    db.prepare('DELETE FROM messages WHERE thread_id=? AND seq>?').run(threadId, pivot.seq);
+    updateThread(threadId, { external_session_id: '', fold_summary: '', status: 'idle', touchActivity: true });
+    return { trimmed: rows, cp: checkpoint };
   });
-
-  const ids = trimmed.map((m) => m.id);
-  const delFts = db.prepare(`DELETE FROM messages_fts WHERE msg_id = ?`);
-  const delLink = db.prepare(`DELETE FROM summary_messages WHERE message_id = ?`);
-  const delMsg = db.prepare(`DELETE FROM messages WHERE id = ?`);
-  for (const id of ids) {
-    delFts.run(id);
-    delLink.run(id);
-    delMsg.run(id);
-  }
-
-  // Clear external_session_id so next provider run builds cleanly from the rewound Corda timeline
-  updateThread(threadId, { external_session_id: '', touchActivity: true });
+  if (!cp) return { thread, rewound_count: 0, checkpoint: null };
+  for (const id of archivedMemories) broadcastEvent('memory_updated', { memory: getMemory(id) });
+  syncMarkdownMirror();
+  if (trimmed.some(m => m.compacted_into_summary_id)) broadcastEvent('dag_updated', { thread_id: threadId });
 
   recordCollabEvent({
     event_type: 'thread_rewind',
@@ -2046,7 +2070,7 @@ export function rewindThreadToMessage(threadId, toMessageId) {
     thread_id: threadId,
     to_message_id: pivot.id,
     rewound_count: trimmed.length,
-    checkpoint: cp,
+    checkpoint: { id: cp.id, message_seq: cp.message_seq, label: cp.label },
   });
 
   return { thread: getThread(threadId), rewound_count: trimmed.length, checkpoint: cp };

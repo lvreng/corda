@@ -227,7 +227,7 @@ export const InteractivePtyPanel: React.FC<InteractivePtyPanelProps> = ({
           <div className="yolo-term-welcome">
             <div className="yolo-term-line is-dim">
               <Terminal size={12} style={{ display: 'inline', verticalAlign: '-2px', marginRight: 5 }} />
-              Corda 2.0 持久交互式 PTY Host（支持 64KB 滚动缓冲热重连、Ctrl+C、交互式确认检测）
+              Corda 持久交互式 PTY Host（支持 64KB 滚动缓冲热重连、Ctrl+C、交互式确认检测）
             </div>
             <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
               <button type="button" className="yolo-term-quick-chip" onClick={() => handleSpawn('')}>

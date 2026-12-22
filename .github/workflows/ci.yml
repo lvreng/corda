@@ -1,4 +1,4 @@
-name: Corda 2.0 CI
+name: Corda CI
 
 on:
   push:
@@ -16,7 +16,7 @@ jobs:
           node-version: 22
       - name: Install dependencies
         run: |
-          npm install --ignore-scripts
+          npm ci --ignore-scripts
           npm --prefix web ci
           npm --prefix site ci
       - name: Build Web UI & Showcase Site
@@ -27,5 +27,7 @@ jobs:
         run: |
           for f in server/*.mjs bin/*.mjs mcp/*.mjs desktop/*.mjs; do node --check "$f"; done
           python3 -m py_compile server/pty-helper.py
-      - name: Run 25-Test E2E Suite
+      - name: Run E2E suite
         run: npm test
+      - name: Run isolated regression checks
+        run: npm run test:regression

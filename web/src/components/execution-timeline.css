@@ -1,0 +1,100 @@
+.exec-history {
+  display: grid;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--fg);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.exec-history header,
+.exec-history footer,
+.exec-history button {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.exec-history header strong {
+  flex: 1;
+  min-width: 8em;
+}
+.exec-history button {
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  border: 1px solid var(--border-2);
+  color: var(--primary);
+  background: var(--tonal-2);
+  border-radius: 9px;
+  padding: 6px 10px;
+}
+.exec-history button:hover {
+  background: var(--active-wash);
+}
+.exec-history button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.exec-history article {
+  --state-color: var(--primary);
+  background: var(--tonal-1);
+  border: 1px solid var(--border-1);
+  border-radius: 14px;
+  padding: 12px;
+  min-width: 0;
+}
+.exec-history :is(article, li):is([data-state='review'], [data-state='interrupted']) {
+  --state-color: var(--prism-amber);
+}
+.exec-history :is(article, li)[data-state='failed'] {
+  --state-color: var(--prism-coral);
+}
+.exec-history :is(article, li)[data-state='done'] {
+  --state-color: var(--prism-emerald);
+}
+.exec-history article b {
+  color: var(--state-color);
+  font-size: 12px;
+}
+.exec-history .exec-meta,
+.exec-history time,
+.exec-history li span {
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+.exec-history ol {
+  margin: 8px 0 10px 4px;
+  padding: 0 0 0 14px;
+  border-left: 1px solid var(--border-2);
+  list-style: none;
+}
+.exec-history li {
+  position: relative;
+  padding: 3px 0;
+}
+.exec-history li::before {
+  content: '';
+  position: absolute;
+  left: -18px;
+  top: 10px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--state-color);
+}
+.exec-history p {
+  margin: 5px 0;
+  white-space: pre-wrap;
+}
+.exec-history .exec-confirm {
+  margin-top: 10px;
+  padding: 9px;
+  background: var(--tonal-2);
+  border-radius: 10px;
+}
+@media (pointer: coarse) {
+  .exec-history button {
+    min-height: 44px;
+  }
+}

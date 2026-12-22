@@ -10,13 +10,16 @@ import type {
   DaemonStatusInfo,
   DagOverview,
   DeliverablePayload,
+  DiscoverImportsResponse,
   ExtensionsCatalog,
   GitDiffSummary,
   HostTelemetry,
   HostTelemetrySnapshot,
+  ImportRunResponse,
   MemoryItem,
   MessageItem,
   NeedsYouInbox,
+  ExecutionTask,
   ProvidersStatus,
   PtySessionItem,
   QuotaStatus,
@@ -115,7 +118,7 @@ export const api = {
   listThreads: (includeArchived = true) =>
     req<{ threads: ThreadItem[] }>(includeArchived ? '/api/threads?includeArchived=1' : '/api/threads?includeArchived=0'),
   refreshProviders: () => req<ProvidersStatus>('/api/providers?refresh=1'),
-  updateSettings: (patch: Partial<AppSettings>) =>
+  updateSettings: (patch: Omit<Partial<AppSettings>, 'providers'> & { providers?: Partial<AppSettings['providers']> }) =>
     req<AppSettings>('/api/settings', { method: 'PATCH', body: JSON.stringify(patch) }),
 
   listMessages: (threadId: string, opts?: { limit?: number; beforeSeq?: number | null }) => {
@@ -134,6 +137,11 @@ export const api = {
       provider?: string;
       model?: string;
       effort?: string;
+      orchestration_enabled?: boolean;
+      sub_model_mode?: 'auto_difficulty' | 'fixed';
+      sub_provider?: string;
+      sub_model?: string;
+      difficulty_preset?: 'balanced' | 'speed' | 'quality' | 'hybrid';
       auto_fold?: boolean;
       queue_mode?: 'parallel' | 'queue';
     }
@@ -211,6 +219,16 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  listMemories: (opts?: { category?: string; domain?: string; status?: string; q?: string; limit?: number }) => {
+    const p = new URLSearchParams();
+    if (opts?.category) p.set('category', opts.category);
+    if (opts?.domain) p.set('domain', opts.domain);
+    if (opts?.status) p.set('status', opts.status);
+    if (opts?.q) p.set('q', opts.q);
+    if (opts?.limit) p.set('limit', String(opts.limit));
+    const qs = p.toString();
+    return req<{ memories: MemoryItem[] }>(`/api/memories${qs ? `?${qs}` : ''}`);
+  },
   createMemory: (payload: {
     category: string;
     domain?: string;
@@ -288,7 +306,7 @@ export const api = {
       { method: 'POST' }
     ),
   mergeWorktree: (threadId: string, cleanupAfterMerge = true) =>
-    req<{ ok: boolean; merged?: boolean; commit?: string; reason?: string; conflicts?: string[] }>(
+    req<{ ok: boolean; merged?: boolean; commit?: string; reason?: string; conflicts?: string[]; warning?: string; cleanup?: { removed_worktree: boolean } }>(
       `/api/threads/${encodeURIComponent(threadId)}/worktree/merge`,
       { method: 'POST', body: JSON.stringify({ cleanup_after_merge: cleanupAfterMerge }) }
     ),
@@ -431,6 +449,14 @@ export const api = {
 
   // Unified "Needs You" Inbox
   getNeedsYou: () => req<NeedsYouInbox>('/api/needs-you'),
+  listExecutions: (workflowId?: string) =>
+    req<{ tasks: ExecutionTask[] }>(workflowId
+      ? `/api/executions?workflowId=${encodeURIComponent(workflowId)}&limit=200` : '/api/executions'),
+  executionAction: (id: string, attempt: string, action: 'retry' | 'resume' | 'acknowledge') =>
+    req<{ ok?: boolean; accepted?: boolean; run_id?: string }>(
+      `/api/executions/${encodeURIComponent(id)}/${action}`,
+      { method: 'POST', body: JSON.stringify({ attempt_id: attempt }) }
+    ),
 
   // Scheduled Automations
   listAutomations: () =>
@@ -476,10 +502,10 @@ export const api = {
     rows?: number;
   }) => req<{ session: PtySessionItem }>('/api/pty/sessions', { method: 'POST', body: JSON.stringify(payload || {}) }),
   getPtySession: (id: string) => req<{ session: PtySessionItem }>(`/api/pty/sessions/${encodeURIComponent(id)}`),
-  writePtyInput: (id: string, data: string) =>
+  writePtyInput: (id: string, data: string, expectedPromptAt?: string) =>
     req<{ ok: boolean; error?: string }>(`/api/pty/sessions/${encodeURIComponent(id)}/input`, {
       method: 'POST',
-      body: JSON.stringify({ data }),
+      body: JSON.stringify({ data, expected_prompt_at: expectedPromptAt }),
     }),
   resizePtySession: (id: string, cols: number, rows: number) =>
     req<{ ok: boolean }>(`/api/pty/sessions/${encodeURIComponent(id)}/resize`, {
@@ -528,4 +554,39 @@ export const api = {
       { method: 'POST', body: JSON.stringify(payload || {}) }
     ),
   getHostTelemetry: () => req<HostTelemetrySnapshot>('/api/telemetry/host'),
+
+  // Universal External Agent Conversations Importer
+  discoverExternalImports: (opts?: { source?: string; q?: string; limit?: number }) => {
+    const p = new URLSearchParams();
+    if (opts?.source) p.set('source', opts.source);
+    if (opts?.q) p.set('q', opts.q);
+    if (opts?.limit) p.set('limit', String(opts.limit));
+    const qs = p.toString();
+    return req<DiscoverImportsResponse>(`/api/imports/discover${qs ? `?${qs}` : ''}`);
+  },
+  importExternalConversations: (payload: {
+    items: Array<{ source: string; external_id: string; file_path?: string }>;
+    category?: string;
+    extract_memory?: boolean;
+  }) =>
+    req<ImportRunResponse>('/api/imports/run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  importConversationFile: (payload: {
+    filename: string;
+    content: string;
+    title?: string;
+    category?: string;
+    extract_memory?: boolean;
+  }) =>
+    req<ImportRunResponse>('/api/imports/file', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  syncAntigravityFull: () =>
+    req<{ ok: boolean; manifest?: Record<string, unknown> | null; stdout_tail?: string; error?: string }>(
+      '/api/imports/antigravity/sync',
+      { method: 'POST' }
+    ),
 };

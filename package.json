@@ -1,14 +1,14 @@
 {
   "name": "corda",
   "productName": "Corda",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
   "main": "desktop/main.mjs",
   "bin": {
     "corda": "./bin/corda.mjs"
   },
-  "description": "Corda 2.0 (铭弦) — Perpetual Single-Thread Multi-Agent OS (Letta + OpenClaw + Lossless-Claw + Orca ADE)",
+  "description": "Corda 2.1 (铭弦) — Local-first multi-agent workbench with execution timelines, resumable sessions and isolated Git worktrees",
   "scripts": {
     "start": "node server/index.mjs",
     "daemon:start": "node server/daemon.mjs start",
@@ -26,7 +26,9 @@
     "preview:site": "npm --prefix site run preview",
     "mcp": "node mcp/prismclaw-mcp.mjs",
     "import:antigravity": "python3 scripts/import-antigravity.py",
-    "test": "node scripts/test-e2e.mjs"
+    "test": "node scripts/test-e2e.mjs",
+    "test:regression": "node scripts/test-regression.mjs .",
+    "bench": "node scripts/test-regression.mjs . --bench"
   },
   "devDependencies": {
     "electron": "^41.1.1"

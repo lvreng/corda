@@ -2188,6 +2188,7 @@ html[data-palette='warm'][data-theme='dark'] {
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
+  max-height: calc(100dvh - 20px);
   padding: 6px;
   border-radius: 13px;
   background-color: var(--ag-cs-menu-bg);
@@ -2271,8 +2272,10 @@ html[data-palette='warm'][data-theme='dark'] {
 .prism-cascade-list {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
   gap: 2px;
-  max-height: min(440px, calc(100vh - 120px));
+  max-height: min(360px, calc(100dvh - 200px));
   overflow-y: auto;
   overflow-x: hidden;
 }
@@ -7141,6 +7144,7 @@ dialog.prism-dialog {
     display: none;
   }
   .topbar-cmd-btn,
+  .topbar-import-btn,
   .topbar-mobile-btn {
     width: 30px;
     padding: 0 !important;
@@ -7428,10 +7432,481 @@ dialog.prism-dialog {
   }
 }
 
+/* ============================================================================
+   Orchestration Mode Silky 2-Level Cascade Picker & Difficulty Tier Matrix
+   ============================================================================ */
 
+.prism-menu-badge.is-primary {
+  background: color-mix(in srgb, var(--primary) 13%, var(--tonal-2));
+  border-color: color-mix(in srgb, var(--primary) 34%, transparent);
+  color: var(--primary);
+}
+.prism-menu-badge.is-emerald {
+  background: color-mix(in srgb, var(--prism-emerald) 14%, var(--tonal-2));
+  border-color: color-mix(in srgb, var(--prism-emerald) 34%, transparent);
+  color: var(--prism-emerald);
+}
+.prism-menu-badge.is-amber {
+  background: color-mix(in srgb, var(--prism-amber) 14%, var(--tonal-2));
+  border-color: color-mix(in srgb, var(--prism-amber) 34%, transparent);
+  color: var(--prism-amber);
+}
+.prism-menu-badge.is-violet {
+  background: color-mix(in srgb, var(--prism-iris) 15%, var(--tonal-2));
+  border-color: color-mix(in srgb, var(--prism-iris) 36%, transparent);
+  color: var(--prism-iris);
+}
 
+.prism-orch-trigger {
+  appearance: none;
+  height: 29px;
+  min-height: 29px;
+  max-width: min(370px, 100%);
+  padding: 0 9px 0 4px;
+  border-radius: 999px;
+  border: 1px solid var(--border-2);
+  background: var(--tonal-2);
+  background-image: var(--card-sheen);
+  box-shadow: inset 0 1px 0 var(--specular), 0 1px 2px rgba(15, 23, 42, 0.06);
+  color: var(--fg-secondary);
+  font-size: 11.8px;
+  font-weight: 540;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  transition:
+    transform 160ms var(--ag-ease-spring),
+    background-color 150ms var(--ag-ease-standard),
+    border-color 160ms ease,
+    color 140ms ease,
+    box-shadow 180ms ease;
+}
 
+.prism-orch-trigger.is-compact {
+  height: 28px;
+  min-height: 28px;
+  font-size: 11.4px;
+}
 
+.prism-orch-trigger.is-orch-on {
+  border-color: color-mix(in srgb, var(--prism-iris) 36%, var(--border-2));
+  background:
+    linear-gradient(
+      115deg,
+      color-mix(in srgb, var(--primary) 9%, var(--tonal-2)),
+      color-mix(in srgb, var(--prism-iris) 9%, var(--tonal-2))
+    );
+  color: var(--fg);
+  box-shadow:
+    inset 0 1px 0 var(--specular),
+    0 1px 3px color-mix(in srgb, var(--prism-iris) 14%, transparent);
+}
 
+.prism-orch-trigger:hover,
+.prism-orch-trigger[aria-expanded='true'] {
+  border-color: color-mix(in srgb, var(--primary) 54%, var(--prism-iris));
+  background:
+    linear-gradient(
+      115deg,
+      color-mix(in srgb, var(--primary) 13%, var(--hover-wash)),
+      color-mix(in srgb, var(--prism-iris) 12%, var(--hover-wash))
+    );
+  color: var(--fg);
+  box-shadow:
+    inset 0 1px 0 var(--specular),
+    0 2px 10px color-mix(in srgb, var(--primary) 18%, transparent);
+}
 
+.prism-orch-trigger:active {
+  transform: scale(0.975);
+}
 
+.prism-orch-trigger.is-pulsing {
+  box-shadow:
+    0 0 0 2.5px color-mix(in srgb, var(--prism-iris) 32%, transparent),
+    0 2px 12px color-mix(in srgb, var(--primary) 28%, transparent);
+}
+
+.prism-orch-pill-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 10.4px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  flex-shrink: 0;
+  transition: background-color 180ms ease, color 180ms ease, box-shadow 180ms ease;
+}
+
+.prism-orch-pill-tag.is-on {
+  background: linear-gradient(135deg, var(--primary), var(--prism-iris));
+  color: #ffffff;
+  box-shadow: 0 1px 6px color-mix(in srgb, var(--prism-iris) 40%, transparent);
+}
+
+.prism-orch-pill-tag.is-off {
+  background: var(--tonal-3);
+  color: var(--fg-secondary);
+  border: 1px solid var(--border-2);
+}
+
+.prism-orch-seg-main,
+.prism-orch-seg-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.prism-orch-seg-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 112px;
+}
+
+.prism-orch-seg-arrow {
+  flex-shrink: 0;
+  opacity: 0.56;
+  color: var(--primary);
+  transition: transform 180ms var(--ag-ease-spring), opacity 140ms ease;
+}
+
+.prism-orch-trigger:hover .prism-orch-seg-arrow {
+  transform: translateX(1.5px);
+  opacity: 0.92;
+}
+
+.prism-orch-seg-sub.is-auto {
+  height: 20px;
+  padding: 0 6.5px;
+  border-radius: 999px;
+  font-size: 10.6px;
+  font-weight: 640;
+  background: color-mix(in srgb, var(--prism-iris) 14%, var(--tonal-2));
+  border: 1px solid color-mix(in srgb, var(--prism-iris) 30%, transparent);
+  color: var(--prism-iris);
+  flex-shrink: 0;
+}
+
+.prism-orch-seg-sub.is-fixed {
+  height: 20px;
+  padding: 0 6.5px 0 4.5px;
+  border-radius: 999px;
+  font-size: 10.8px;
+  font-weight: 580;
+  background: color-mix(in srgb, var(--prism-amber) 11%, var(--tonal-2));
+  border: 1px solid color-mix(in srgb, var(--prism-amber) 28%, transparent);
+  color: var(--fg);
+  min-width: 0;
+}
+
+.prism-orch-seg-sub.is-fixed .prism-orch-seg-label {
+  max-width: 96px;
+}
+
+.prism-orch-chevron {
+  flex-shrink: 0;
+  opacity: 0.65;
+  transition: transform 190ms var(--ag-ease-spring), opacity 140ms ease;
+}
+
+.prism-orch-trigger:hover .prism-orch-chevron {
+  opacity: 0.95;
+}
+
+/* Level 1 Interactive Optical Header */
+.prism-orch-l1-hdr {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 2px 1px 3px;
+}
+
+.prism-orch-l1-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.prism-orch-l1-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--fg);
+}
+
+.prism-orch-switch {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-2);
+  font-size: 10.5px;
+  font-weight: 660;
+  cursor: pointer;
+  transition:
+    transform 150ms var(--ag-ease-spring),
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease;
+}
+
+.prism-orch-switch:active {
+  transform: scale(0.95);
+}
+
+.prism-orch-switch.is-on {
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--primary) 18%, var(--tonal-2)),
+    color-mix(in srgb, var(--prism-iris) 20%, var(--tonal-2))
+  );
+  border-color: color-mix(in srgb, var(--prism-iris) 44%, transparent);
+  color: var(--prism-iris);
+}
+
+.prism-orch-switch.is-off {
+  background: var(--tonal-2);
+  color: var(--fg-muted);
+}
+
+.prism-orch-switch-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--fg-muted);
+  transition: background-color 160ms ease, box-shadow 160ms ease, transform 180ms var(--ag-ease-spring);
+}
+
+.prism-orch-switch.is-on .prism-orch-switch-dot {
+  background: var(--prism-emerald);
+  box-shadow: 0 0 7px color-mix(in srgb, var(--prism-emerald) 75%, transparent);
+  transform: scale(1.08);
+}
+
+.prism-orch-route-strip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 7px;
+  border-radius: 9px;
+  border: 1px solid var(--border-1);
+  background: var(--tonal-1);
+  font-size: 10.6px;
+  overflow: hidden;
+}
+
+.prism-orch-route-strip.is-active {
+  border-color: color-mix(in srgb, var(--prism-iris) 24%, var(--border-1));
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--primary) 7%, var(--tonal-1)),
+    color-mix(in srgb, var(--prism-iris) 8%, var(--tonal-1))
+  );
+}
+
+.prism-orch-route-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.prism-orch-route-node > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.prism-orch-route-node.is-main {
+  background: color-mix(in srgb, var(--primary) 11%, var(--tonal-2));
+  color: var(--fg);
+}
+
+.prism-orch-route-node.is-auto {
+  background: color-mix(in srgb, var(--prism-iris) 14%, var(--tonal-2));
+  color: var(--prism-iris);
+}
+
+.prism-orch-route-node.is-sub {
+  background: color-mix(in srgb, var(--prism-amber) 14%, var(--tonal-2));
+  color: var(--fg);
+}
+
+.prism-orch-route-arrow {
+  flex-shrink: 0;
+  color: var(--prism-iris);
+  opacity: 0.72;
+}
+
+.prism-orch-route-direct-hint {
+  margin-left: auto;
+  font-size: 10.2px;
+  font-weight: 540;
+  color: var(--fg-muted);
+}
+
+/* Level 2 Panel Header & Live Difficulty Matrix Footer */
+.prism-orch-l2-hdr {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.4px;
+  font-weight: 660;
+  color: var(--fg);
+}
+
+.prism-orch-tier-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 3px 4px 2px;
+}
+
+.prism-orch-tier-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.3px;
+  font-weight: 650;
+  color: var(--fg-secondary);
+}
+
+.prism-orch-tier-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 3.5px;
+}
+
+.prism-orch-tier-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.8px;
+  padding: 3px 6px;
+  border-radius: 7px;
+  background: var(--tonal-1);
+  border: 1px solid var(--border-1);
+}
+
+.prism-orch-tier-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 680;
+  font-size: 10.2px;
+  flex-shrink: 0;
+}
+
+.prism-orch-tier-dot::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+}
+
+.prism-orch-tier-dot.is-simple {
+  color: var(--prism-emerald);
+}
+.prism-orch-tier-dot.is-simple::before {
+  background: var(--prism-emerald);
+}
+
+.prism-orch-tier-dot.is-medium {
+  color: var(--primary);
+}
+.prism-orch-tier-dot.is-medium::before {
+  background: var(--primary);
+}
+
+.prism-orch-tier-dot.is-complex {
+  color: var(--prism-iris);
+}
+.prism-orch-tier-dot.is-complex::before {
+  background: var(--prism-iris);
+}
+
+.prism-orch-tier-model {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg);
+  font-weight: 560;
+}
+
+.prism-orch-tier-prov {
+  font-family: var(--font-mono);
+  font-size: 9.4px;
+  font-weight: 700;
+  padding: 0.5px 4px;
+  border-radius: 4px;
+  background: var(--tonal-3);
+  color: var(--fg-secondary);
+}
+
+/* Dispatch Card Difficulty/Routing Badge */
+.dispatch-routing-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 17px;
+  padding: 0 5.5px;
+  border-radius: 999px;
+  font-size: 9.8px;
+  font-weight: 650;
+  background: color-mix(in srgb, var(--prism-iris) 13%, var(--tonal-2));
+  border: 1px solid color-mix(in srgb, var(--prism-iris) 28%, transparent);
+  color: var(--prism-iris);
+}
+
+.dispatch-routing-chip.is-simple {
+  background: color-mix(in srgb, var(--prism-emerald) 13%, var(--tonal-2));
+  border-color: color-mix(in srgb, var(--prism-emerald) 30%, transparent);
+  color: var(--prism-emerald);
+}
+
+.dispatch-routing-chip.is-medium {
+  background: color-mix(in srgb, var(--primary) 12%, var(--tonal-2));
+  border-color: color-mix(in srgb, var(--primary) 28%, transparent);
+  color: var(--primary);
+}
+
+.dispatch-routing-chip.is-fixed {
+  background: color-mix(in srgb, var(--prism-amber) 13%, var(--tonal-2));
+  border-color: color-mix(in srgb, var(--prism-amber) 30%, transparent);
+  color: var(--prism-amber);
+}
+
+@media (max-width: 1180px) {
+  .prism-orch-trigger {
+    max-width: 280px;
+  }
+  .prism-orch-seg-label {
+    max-width: 78px;
+  }
+  .prism-orch-seg-sub.is-fixed .prism-orch-seg-label {
+    max-width: 68px;
+  }
+}

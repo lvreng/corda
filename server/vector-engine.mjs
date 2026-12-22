@@ -134,7 +134,8 @@ export async function computeSemanticVector(text, settingsOverride = null) {
 
   if (baseUrl && embModel) {
     try {
-      const apiKey = String(settings?.providers?.openaiCompatApiKey || '').trim();
+      const apiKey = baseUrl === String(settings?.providers?.openaiCompatBaseUrl || '').trim().replace(/\/$/, '')
+        ? String(settings?.providers?.openaiCompatApiKey || '').trim() : '';
       const res = await fetch(`${baseUrl}/embeddings`, {
         method: 'POST',
         headers: {
@@ -204,36 +205,63 @@ export function deleteEntityVector(entityType, entityId, dbOverride = null) {
   db.prepare(`DELETE FROM memory_vectors WHERE entity_type = ? AND entity_id = ?`).run(entityType, entityId);
 }
 
-/**
- * Search stored SQLite vectors by cosine similarity (filters by matching dimension/model).
- */
-export function vectorSearchMemories(queryText, { limit = 20, minScore = 0.18, dbOverride = null } = {}) {
-  const db = dbOverride || getDb();
-  const qVec = computeLocalSemanticVector(queryText);
-  const rows = db
-    .prepare(
-      `SELECT v.entity_id, v.vector_json, v.dim, m.*
-       FROM memory_vectors v
-       JOIN memories m ON m.id = v.entity_id
-       WHERE v.entity_type = 'memory' AND v.dim = ? AND m.status = 'active'`
-    )
-    .all(qVec.length);
+// Keep only decoded vectors, never stale memory text or status. Check the current
+// active IDs and content hashes on each search, including writes from other processes.
+const vectorCaches = new WeakMap();
+const MAX_CACHED_VECTORS = 16384;
 
-  const scored = [];
-  for (const r of rows) {
-    let vec;
-    try {
-      vec = JSON.parse(r.vector_json);
-    } catch {
-      continue;
-    }
-    const sim = cosineSimilarity(qVec, vec);
-    if (sim >= minScore) {
-      scored.push({ row: r, similarity: sim });
+export function vectorSearchMemories(queryText, { limit = 20, minScore = 0.18, dbOverride = null,
+  category = null, domain = null } = {}) {
+  const db = dbOverride || getDb();
+  const q = computeLocalSemanticVector(queryText);
+  const norm = Math.sqrt(q.reduce((v, x) => v + x * x, 0));
+  if (!norm || limit <= 0) return [];
+  let cache = vectorCaches.get(db);
+  if (!cache) {
+    cache = new Map();
+    vectorCaches.set(db, cache);
+  }
+  const rows = db.prepare(`SELECT v.entity_id, v.content_hash
+    FROM memory_vectors v JOIN memories m ON m.id = v.entity_id
+    WHERE v.entity_type='memory' AND v.dim=? AND v.model=? AND m.status='active'
+    AND (? IS NULL OR m.category=?) AND (? IS NULL OR m.domain=?)`)
+    .all(q.length, LOCAL_MODEL_ID, category, category, domain, domain);
+  const missing = rows.filter(r => cache.get(r.entity_id)?.hash !== r.content_hash);
+  const available = new Map();
+  for (let i = 0; i < missing.length; i += 400) {
+    const ids = missing.slice(i, i + 400).map(r => r.entity_id);
+    const batch = db.prepare(`SELECT entity_id, content_hash, vector_json FROM memory_vectors
+      WHERE entity_type='memory' AND model=? AND entity_id IN (${ids.map(() => '?').join(',')})`).all(LOCAL_MODEL_ID, ...ids);
+    for (const r of batch) {
+      try {
+        const values = JSON.parse(r.vector_json);
+        if (!Array.isArray(values) || values.length !== q.length) continue;
+        const vec = Float64Array.from(values);
+        const length = Math.sqrt(vec.reduce((v, x) => v + x * x, 0));
+        if (length > 1e-9) available.set(r.entity_id, { hash: r.content_hash, vec, length });
+      } catch {
+        // Ignore malformed rows without discarding the other matches.
+      }
     }
   }
-  scored.sort((a, b) => b.similarity - a.similarity);
-  return scored.slice(0, limit);
+  const best = [];
+  for (const {entity_id: id, content_hash: hash} of rows) {
+    const item = available.get(id) || cache.get(id);
+    if (!item || item.hash !== hash) continue;
+    let dot = 0;
+    for (let j = 0; j < q.length; j++) dot += q[j] * item.vec[j];
+    const similarity = dot / (norm * item.length);
+    if (similarity < minScore || (best.length >= limit && best.at(-1).similarity >= similarity)) continue;
+    let pos = best.length;
+    while (pos > 0 && best[pos - 1].similarity < similarity) pos--;
+    best.splice(pos, 0, { id, similarity });
+    if (best.length > limit) best.pop();
+  }
+  for (const [id, item] of available) cache.set(id, item);
+  while (cache.size > MAX_CACHED_VECTORS) cache.delete(cache.keys().next().value);
+  const hydrate = db.prepare(`SELECT m.*, t.title AS source_thread_title, t.category AS source_thread_category
+    FROM memories m LEFT JOIN threads t ON t.id=m.source_thread_id WHERE m.id=? AND m.status='active'`);
+  return best.map(({id, similarity}) => ({row: hydrate.get(id), similarity})).filter(hit => hit.row);
 }
 
 /**

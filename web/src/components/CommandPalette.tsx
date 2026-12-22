@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Database,
+  FolderDown,
   MessageSquare,
   Moon,
   Network,
@@ -30,6 +31,7 @@ interface CommandPaletteProps {
   onSelectThread: (id: string) => void;
   onSwitchTab: (tab: 'chat' | 'board' | 'memory' | 'skills') => void;
   onNewSubThread: () => void;
+  onImportConversations?: () => void;
   onRunSleepCycle: () => void;
   onOpenSettings: () => void;
   onApplyPreset: (mode: 'light' | 'dark', palette: 'obsidian' | 'warm') => void;
@@ -43,6 +45,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onSelectThread,
   onSwitchTab,
   onNewSubThread,
+  onImportConversations,
   onRunSleepCycle,
   onOpenSettings,
   onApplyPreset,
@@ -75,6 +78,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <Plus size={14} color="var(--primary)" />,
         run: () => onNewSubThread(),
       },
+      ...(onImportConversations
+        ? [
+            {
+              id: 'act:import-agents',
+              group: '快捷动作',
+              label: '导入其他 Agent 对话（Antigravity / Codex / Claude Code / Cursor / 文件）',
+              hint: 'Import',
+              icon: <FolderDown size={14} color="var(--primary)" />,
+              run: () => onImportConversations(),
+            },
+          ]
+        : []),
       {
         id: 'act:board',
         group: '工作视图',
@@ -176,7 +191,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     return list
       .filter((item) => item.label.toLowerCase().includes(q) || item.group.toLowerCase().includes(q) || (item.hint || '').toLowerCase().includes(q))
       .slice(0, 16);
-  }, [threads, memories, query, onApplyPreset, onNewSubThread, onOpenSettings, onRunSleepCycle, onSelectThread, onSwitchTab]);
+  }, [threads, memories, query, onApplyPreset, onImportConversations, onNewSubThread, onOpenSettings, onRunSleepCycle, onSelectThread, onSwitchTab]);
 
   useEffect(() => {
     setActiveIdx(0);

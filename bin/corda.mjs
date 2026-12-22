@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Corda 2.0 Self-Driving CLI (`corda`).
+ * Corda Self-Driving CLI (`corda`).
  * Inspired by Orca's `orca agent-context --json` & CLI orchestration:
  * Anything a human can do in Corda, sub-agents and shell scripts can do deterministically:
  *  - `corda deliverable publish <file...> --title "..." [--thread <id>]` (zero regex guessing!)
@@ -15,6 +15,7 @@
  *  - `corda pty list`
  */
 
+import { CORDA_VERSION } from '../server/version.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -96,11 +97,11 @@ function parseFlags(argv) {
 
 export const AGENT_CONTEXT_SCHEMA = {
   app: 'corda',
-  version: '2.0.0',
+  version: CORDA_VERSION,
   schema_version: 1,
   commands: [
     { command: 'corda status [--json]', summary: 'Show cordad daemon, active runs, and health readiness' },
-    { command: 'corda agent-context [--json]', summary: 'Print machine-readable Corda 2.0 CLI command schema' },
+    { command: 'corda agent-context [--json]', summary: 'Print machine-readable Corda CLI command schema' },
     { command: 'corda daemon status|start|stop|restart', summary: 'Manage decoupled headless cordad background daemon' },
     { command: 'corda deliverable publish <file...> --title <text> [--summary <text>] [--content <md>] [--thread <id>] [--tier final|process]', summary: 'Deterministically register a verified Final Deliverable with files and full report' },
     { command: 'corda subthread list [--json]', summary: 'List categorized sub-threads and statuses' },
@@ -117,7 +118,7 @@ export const AGENT_CONTEXT_SCHEMA = {
 };
 
 function printHelp() {
-  console.log('Corda 2.0 CLI (铭弦自驱命令行)\n');
+  console.log(`Corda ${CORDA_VERSION} CLI (铭弦自驱命令行)\n`);
   for (const c of AGENT_CONTEXT_SCHEMA.commands) {
     console.log(`  ${c.command.padEnd(56)} ${c.summary}`);
   }
@@ -311,7 +312,7 @@ async function main() {
   throw new Error(`Unknown command: corda ${argv.join(' ')} (run 'corda --help')`);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((err) => {
     console.error(JSON.stringify({ ok: false, error: err?.message || String(err) }));
     process.exit(1);

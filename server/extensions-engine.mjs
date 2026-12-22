@@ -248,7 +248,7 @@ export function renderSandboxedWidgetHtml(id) {
   .gpu { border-top: 1px dashed rgba(130,160,255,0.18); padding-top: 7px; margin-top: 6px; }
 </style></head><body>
 <div class="card">
-  <div class="row"><strong style="font-size:12.5px">Corda 2.0 算力遥测 HUD</strong><span class="pill"><span class="dot"></span><span id="host">等待遥测...</span></span></div>
+  <div class="row"><strong style="font-size:12.5px">Corda 算力遥测 HUD</strong><span class="pill"><span class="dot"></span><span id="host">等待遥测...</span></span></div>
   <div class="row"><span class="k">内存使用</span><span class="v" id="mem">--</span></div>
   <div class="bar"><div class="fill" id="memBar" style="width:0%"></div></div>
   <div class="row"><span class="k">系统负载 (1m / 5m)</span><span class="v" id="load">--</span></div>

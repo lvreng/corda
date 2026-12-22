@@ -183,6 +183,10 @@ function runOptionalSetupScript(worktreePath, script) {
   }
 }
 
+export function readBaseCommit(repoRoot) {
+  return runGit(['rev-parse', '--verify', 'HEAD^{commit}'], repoRoot, { timeout: 3000 }).trim();
+}
+
 export function ensureWorktreeForThread(threadId, baseDir, options = {}) {
   const repoRoot = detectGitRepoRoot(baseDir);
   if (!repoRoot) {
@@ -191,7 +195,8 @@ export function ensureWorktreeForThread(threadId, baseDir, options = {}) {
 
   let baseCommit = '';
   try {
-    baseCommit = runGit(['rev-parse', 'HEAD'], repoRoot, { timeout: 3000 }).trim();
+    baseCommit = options.baseCommit || readBaseCommit(repoRoot);
+    if (!/^[0-9a-f]{40,64}$/.test(baseCommit)) throw new Error('无效的起始提交');
   } catch {
     return { ok: false, error: 'Git 仓库尚无初始提交（HEAD），暂无法创建 Worktree' };
   }
@@ -204,6 +209,14 @@ export function ensureWorktreeForThread(threadId, baseDir, options = {}) {
   fs.mkdirSync(worktreesRoot, { recursive: true });
 
   if (fs.existsSync(path.join(worktreePath, '.git'))) {
+    try {
+      const previous = verifyWorktree(worktreePath, repoRoot, branch);
+      if (options.baseCommit && (previous !== baseCommit || hasLocalFiles(worktreePath))) {
+        return { ok: false, error: '同名工作树有历史改动，请核对后再派发' };
+      }
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
     return {
       ok: true,
       reused: true,
@@ -226,6 +239,9 @@ export function ensureWorktreeForThread(threadId, baseDir, options = {}) {
     }
 
     if (branchExists) {
+      if (options.baseCommit && runGit(['rev-parse', `refs/heads/${branch}`], repoRoot) !== baseCommit) {
+        return { ok: false, error: '同名分支偏离本次起点，请先处理已有分支' };
+      }
       runGit(['worktree', 'add', worktreePath, branch], repoRoot);
     } else {
       runGit(['worktree', 'add', '-b', branch, worktreePath, baseCommit], repoRoot);
@@ -244,7 +260,7 @@ export function ensureWorktreeForThread(threadId, baseDir, options = {}) {
       ...(repoCfg.sharedDirs || []),
     ];
     const symlinkedDirs = applySharedSymlinks(repoRoot, worktreePath, mergedShared);
-    const shouldRunSetup = options.runSetupScript ?? settings.worktree?.runSetupScript !== false;
+    const shouldRunSetup = options.runSetupScript ?? settings.worktree?.runSetupScript === true;
     const setupResult = shouldRunSetup && repoCfg.setupScript
       ? runOptionalSetupScript(worktreePath, repoCfg.setupScript)
       : { ran: false, ok: true, output: '' };
@@ -389,7 +405,7 @@ export function getWorktreeDiff(worktreePath, baseRepoDir = '', branch = '') {
   } catch (err) {
     return {
       is_git: true,
-      clean: true,
+      clean: false,
       changed_files: [],
       insertions: 0,
       deletions: 0,
@@ -397,6 +413,24 @@ export function getWorktreeDiff(worktreePath, baseRepoDir = '', branch = '') {
       error: err?.message || '读取 Git Diff 失败',
     };
   }
+}
+
+// Refuse stale mappings, renamed branches and directories outside this repository.
+export function verifyWorktree(dir, base, branch) {
+  if (!branch?.startsWith('corda/') || !dir || !base) throw new Error('工作树信息不完整');
+  const root = fs.realpathSync(dir);
+  const baseRoot = fs.realpathSync(base);
+  const common = (cwd) => fs.realpathSync(path.resolve(cwd, runGit(['rev-parse', '--git-common-dir'], cwd)));
+  if (root === baseRoot || fs.realpathSync(runGit(['rev-parse', '--show-toplevel'], dir)) !== root ||
+      common(dir) !== common(base) || runGit(['symbolic-ref', '--short', 'HEAD'], dir) !== branch) {
+    throw new Error('工作树与登记的仓库或分支不匹配，已停止操作');
+  }
+  return runGit(['rev-parse', 'HEAD'], dir);
+}
+
+function hasLocalFiles(dir) {
+  // Include ignored build outputs and user files. Never auto-remove these on merge.
+  return Boolean(runGit(['status', '--porcelain', '--ignored', '--untracked-files=normal'], dir));
 }
 
 export function mergeWorktreeToBase(worktreePath, baseRepoDir, branch, { cleanupAfter = true } = {}) {
@@ -407,8 +441,17 @@ export function mergeWorktreeToBase(worktreePath, baseRepoDir, branch, { cleanup
     return { ok: false, error: '仅允许合并 Corda 隔离分支 (corda/*)' };
   }
 
-  if (worktreePath && fs.existsSync(worktreePath)) {
-    createWorktreeCheckpointCommit(worktreePath, 'final merge snapshot');
+  let expectedHead;
+  try {
+    verifyWorktree(worktreePath, baseRepoDir, branch);
+    const checkpoint = createWorktreeCheckpointCommit(worktreePath, 'final merge snapshot');
+    if (!checkpoint.ok || !checkpoint.commit) throw new Error('检查点提交失败，请检查 Git 钩子和暂存区');
+    expectedHead = verifyWorktree(worktreePath, baseRepoDir, branch);
+    if (checkpoint.commit !== expectedHead || runGit(['status', '--porcelain'], worktreePath)) {
+      throw new Error('提交后工作树又发生变化');
+    }
+  } catch (err) {
+    return { ok: false, error: `${err.message}，已保留工作树并停止合并` };
   }
 
   const baseStatus = runGit(['status', '--porcelain'], baseRepoDir, { timeout: 4000 }).trim();
@@ -428,7 +471,7 @@ export function mergeWorktreeToBase(worktreePath, baseRepoDir, branch, { cleanup
         'user.email=corda@local',
         'merge',
         '--no-ff',
-        branch,
+        expectedHead,
         '-m',
         `Merge isolated Corda sub-thread ${branch}`,
       ],
@@ -436,10 +479,13 @@ export function mergeWorktreeToBase(worktreePath, baseRepoDir, branch, { cleanup
       { timeout: 12000 }
     );
 
-    if (cleanupAfter) {
-      discardWorktree(worktreePath, baseRepoDir, branch);
-    }
-    return { ok: true, merged: true, branch, output: mergeOut.slice(0, 600) };
+    const cleanup = cleanupAfter
+      ? discardWorktree(worktreePath, baseRepoDir, branch, { expectedHead })
+      : null;
+    return {
+      ok: true, merged: true, branch, output: mergeOut.slice(0, 600), cleanup,
+      warning: cleanup && !cleanup.ok ? `已合并，清理未完成：${cleanup.error}` : undefined,
+    };
   } catch (err) {
     try {
       runGit(['merge', '--abort'], baseRepoDir, { timeout: 4000 });
@@ -454,40 +500,28 @@ export function mergeWorktreeToBase(worktreePath, baseRepoDir, branch, { cleanup
   }
 }
 
-export function discardWorktree(worktreePath, baseRepoDir, branch) {
-  const results = { removed_worktree: false, deleted_branch: false };
-  if (baseRepoDir && fs.existsSync(baseRepoDir)) {
-    if (worktreePath && fs.existsSync(worktreePath)) {
-      try {
-        runGit(['worktree', 'remove', '--force', worktreePath], baseRepoDir, { timeout: 8000 });
-        results.removed_worktree = true;
-      } catch {
-        try {
-          fs.rmSync(worktreePath, { recursive: true, force: true });
-          runGit(['worktree', 'prune'], baseRepoDir, { timeout: 4000 });
-          results.removed_worktree = true;
-        } catch {
-          // ignore
-        }
-      }
+export function discardWorktree(worktreePath, baseRepoDir, branch, { force = false, expectedHead } = {}) {
+  const result = { removed_worktree: false, deleted_branch: false };
+  try {
+    const head = verifyWorktree(worktreePath, baseRepoDir, branch);
+    if (!force) {
+      if (expectedHead && head !== expectedHead) throw new Error('工作树出现了新的提交');
+      runGit(['merge-base', '--is-ancestor', head, 'HEAD'], baseRepoDir);
+      if (hasLocalFiles(worktreePath)) throw new Error('存在本地文件或未提交变更，已保留工作树');
     }
-    if (branch && branch.startsWith('corda/')) {
-      try {
-        runGit(['branch', '-D', branch], baseRepoDir, { timeout: 4000 });
-        results.deleted_branch = true;
-      } catch {
-        // ignore
-      }
+    // Only an explicit user discard may force removal. Never fall back to recursive fs deletion.
+    runGit(['worktree', 'remove', ...(force ? ['--force'] : []), worktreePath], baseRepoDir);
+    result.removed_worktree = true;
+    // The branch may have advanced or been checked out again during cleanup.
+    if (runGit(['rev-parse', `refs/heads/${branch}`], baseRepoDir) !== head) {
+      throw new Error('分支已更新，已保留分支');
     }
-  } else if (worktreePath && fs.existsSync(worktreePath)) {
-    try {
-      fs.rmSync(worktreePath, { recursive: true, force: true });
-      results.removed_worktree = true;
-    } catch {
-      // ignore
-    }
+    runGit(['branch', force ? '-D' : '-d', branch], baseRepoDir);
+    result.deleted_branch = true;
+    return { ok: true, ...result };
+  } catch (err) {
+    return { ok: false, ...result, error: String(err.message).slice(0, 350) };
   }
-  return { ok: true, ...results };
 }
 
 /**
@@ -529,41 +563,51 @@ export function previewWorktreeCleanup(options = {}) {
     const ageDays = Math.max(0, (nowMs - Date.parse(row.updated_at || '')) / 86400000);
 
     if (!exists) {
-      candidates.push({
+      kept.push({
         thread_id: row.id,
         title: row.title,
         worktree_path: wtPath,
         branch,
         base_repo_dir: baseRepo,
         reason: 'missing_on_disk',
-        reason_label: '磁盘目录已不存在，仅需清理残留记录与分支',
+        reason_label: '未找到工作树，请确认磁盘已挂载，保留记录与分支',
         age_days: Number(ageDays.toFixed(1)),
       });
       continue;
     }
 
-    if (row.status === 'running' || row.status === 'queued') {
+    if (row.status === 'running' || row.status === 'queued' || row.status === 'review' ||
+        db.prepare("SELECT 1 FROM execution_tasks WHERE thread_id=? AND status IN ('waiting','queued','running','failed','interrupted','review') AND acknowledged_at IS NULL LIMIT 1").get(row.id)) {
       kept.push({
         thread_id: row.id,
         title: row.title,
         worktree_path: wtPath,
         branch,
         reason: 'active_thread',
-        reason_label: '子对话正在运行或排队中',
+        reason_label: '子对话正在运行、排队或等待复核',
       });
       continue;
     }
 
     const diff = getWorktreeDiff(wtPath, baseRepo, branch);
-    const hasUntrackedOrDirty = (diff.changed_files || []).length > 0;
-    if (policy.keepWhenUntracked && hasUntrackedOrDirty) {
+    let hasUntrackedOrDirty;
+    try {
+      if (!diff.is_git || diff.error) throw new Error(diff.error || 'Git 状态未知');
+      verifyWorktree(wtPath, baseRepo, branch);
+      hasUntrackedOrDirty = hasLocalFiles(wtPath);
+    } catch (err) {
+      kept.push({ thread_id: row.id, title: row.title, worktree_path: wtPath, branch,
+        reason: 'inspection_failed', reason_label: `无法验证工作树，已保留：${err.message}` });
+      continue;
+    }
+    if (hasUntrackedOrDirty) {
       kept.push({
         thread_id: row.id,
         title: row.title,
         worktree_path: wtPath,
         branch,
         reason: 'uncommitted_files',
-        reason_label: `存在 ${diff.changed_files.length} 个未提交/未追踪改动（已受保护）`,
+        reason_label: '存在未提交、未追踪或忽略文件，已保留',
       });
       continue;
     }
@@ -589,7 +633,7 @@ export function previewWorktreeCleanup(options = {}) {
         reason_label: '分支已合并且无未提交改动',
         age_days: Number(ageDays.toFixed(1)),
       });
-    } else if (diff.clean && ageDays >= policy.maxAgeDays) {
+    } else if (isMerged && diff.clean && ageDays >= policy.maxAgeDays) {
       candidates.push({
         thread_id: row.id,
         title: row.title,
@@ -635,7 +679,8 @@ export function runWorktreeCleanup(options = {}) {
 
   for (const item of preview.candidates) {
     try {
-      discardWorktree(item.worktree_path, item.base_repo_dir, item.branch);
+      const result = discardWorktree(item.worktree_path, item.base_repo_dir, item.branch);
+      if (!result.ok) throw new Error(result.error);
       db.prepare(
         `UPDATE threads SET worktree_path = '', worktree_branch = '', working_dir = CASE WHEN base_repo_dir != '' THEN base_repo_dir ELSE working_dir END, updated_at = ? WHERE id = ?`
       ).run(now, item.thread_id);

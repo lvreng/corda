@@ -4,6 +4,7 @@ import {
   Command,
   Copy as RestoreIcon,
   Database,
+  FolderDown,
   Gauge,
   Layers,
   MessageSquare,
@@ -21,14 +22,14 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from './api';
+import { release } from './version';
 import { ChatStage } from './components/ChatStage';
-import { CollabBoard } from './components/CollabBoard';
 import { CommandPalette } from './components/CommandPalette';
 import { CordaLogoMark } from './components/CordaLogo';
 import { CordaV2ControlModal, type V2ControlTab } from './components/CordaV2ControlModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { ImportConversationsModal } from './components/ImportConversationsModal';
 import { LiveTelemetryRail } from './components/LiveTelemetryRail';
-import { MemoryDagStudio } from './components/MemoryDagStudio';
 import { NewSubThreadModal } from './components/NewSubThreadModal';
 import { OpticalBackdrop } from './components/OpticalBackdrop';
 import { PrismCascadeMenu, type CascadeMenuItem } from './components/PrismCascadeMenu';
@@ -40,7 +41,6 @@ import {
 import { SettingsModal } from './components/SettingsModal';
 import { RemoteMobileModal } from './components/RemoteMobileModal';
 import { Sidebar } from './components/Sidebar';
-import { SkillsStudio } from './components/SkillsStudio';
 import { YoloCoreStage } from './components/YoloCoreStage';
 import { YoloOutputRail } from './components/YoloOutputRail';
 import { glideIndicator, installGlobalMotionRuntime } from './motion/springEngine';
@@ -72,6 +72,16 @@ import type {
   ThreadItem,
   YoloArtifactCard,
 } from './types';
+
+const CollabBoard = React.lazy(() =>
+  import('./components/CollabBoard').then((m) => ({ default: m.CollabBoard }))
+);
+const MemoryDagStudio = React.lazy(() =>
+  import('./components/MemoryDagStudio').then((m) => ({ default: m.MemoryDagStudio }))
+);
+const SkillsStudio = React.lazy(() =>
+  import('./components/SkillsStudio').then((m) => ({ default: m.SkillsStudio }))
+);
 
 declare global {
   interface Window {
@@ -201,6 +211,7 @@ export const App: React.FC = () => {
   const [ptyScrollbackMap, setPtyScrollbackMap] = useState<Record<string, string>>({});
   const [ptyFocusSeq, setPtyFocusSeq] = useState(0);
   const [showNewSub, setShowNewSub] = useState(false);
+  const [showImportModal, setShowImportModal] = useState(false);
   const [showCmdPalette, setShowCmdPalette] = useState(false);
   const [showThemeMenu, setShowThemeMenu] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -472,15 +483,8 @@ export const App: React.FC = () => {
   }, []);
 
   const loadBootstrap = useCallback(async () => {
-    const [data, allThreadsRes] = await Promise.all([
-      api.bootstrap(),
-      api.listThreads(true).catch(() => null),
-    ]);
-    const fullThreads =
-      allThreadsRes && Array.isArray(allThreadsRes.threads) && allThreadsRes.threads.length >= data.threads.length
-        ? allThreadsRes.threads
-        : data.threads;
-    setThreads(fullThreads);
+    const data = await api.bootstrap();
+    setThreads(data.threads);
     setCategories(data.categories);
     setMemoryCategories(data.memory_categories);
     setCoreBlocks(data.core_blocks);
@@ -575,14 +579,14 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    // The selected-thread effect fetches messages after loading changes to false.
     loadBootstrap()
-      .then(() => loadThreadMessages('main'))
       .catch((err) => {
         setLoading(false);
         notify(`初始化失败：${err.message}`);
       });
     refreshQuota(false);
-  }, [loadBootstrap, loadThreadMessages, refreshQuota, notify]);
+  }, [loadBootstrap, refreshQuota, notify]);
 
   const refreshV2State = useCallback(async () => {
     const [ny, autos, h, exts, ptys, dm] = await Promise.all([
@@ -1436,6 +1440,7 @@ export const App: React.FC = () => {
       api.getNeedsYou().then(setNeedsYou).catch(() => {});
     });
 
+    es.addEventListener('execution_changed', () => window.dispatchEvent(new Event('corda:execution')));
     es.addEventListener('needs_you_changed', () => {
       api.getNeedsYou().then(setNeedsYou).catch(() => {});
     });
@@ -1686,7 +1691,18 @@ export const App: React.FC = () => {
     async (
       threadId: string,
       content: string,
-      opts?: { provider?: string; model?: string; effort?: string; auto_fold?: boolean; queue_mode?: 'parallel' | 'queue' }
+      opts?: {
+        provider?: string;
+        model?: string;
+        effort?: string;
+        orchestration_enabled?: boolean;
+        sub_model_mode?: 'auto_difficulty' | 'fixed';
+        sub_provider?: string;
+        sub_model?: string;
+        difficulty_preset?: 'balanced' | 'speed' | 'quality' | 'hybrid';
+        auto_fold?: boolean;
+        queue_mode?: 'parallel' | 'queue';
+      }
     ) => {
       try {
         const res = await api.sendMessage(threadId, { content, ...opts });
@@ -1698,6 +1714,60 @@ export const App: React.FC = () => {
       }
     },
     [notify]
+  );
+
+  const handleUpdateOrchestration = useCallback(
+    async (patch: Partial<NonNullable<AppSettings['orchestration']>>) => {
+      if (!settings) return;
+      const nextOrch = {
+        ...(settings.orchestration || {}),
+        ...patch,
+      };
+      const nextProviders =
+        patch.subAgentProvider && patch.subAgentModel
+          ? {
+              ...settings.providers,
+              defaultSubProvider: patch.subAgentProvider,
+              defaultSubModel: patch.subAgentModel,
+            }
+          : settings.providers;
+      const optimistic: AppSettings = {
+        ...settings,
+        orchestration: nextOrch,
+        providers: nextProviders,
+      };
+      setSettings(optimistic);
+      try {
+        const saved = await api.updateSettings({
+          orchestration: patch,
+          ...(patch.subAgentProvider && patch.subAgentModel
+            ? { providers: { defaultSubProvider: patch.subAgentProvider, defaultSubModel: patch.subAgentModel } }
+            : {}),
+        });
+        setSettings((current) => (current === optimistic ? saved : current));
+        if (patch.enabled === false) {
+          notify('已切换为单对话直答模式（仅主对话直接作答）');
+        } else if (patch.subAgentModelMode === 'fixed' && patch.subAgentModel) {
+          notify(`编排模式：子代理锁定使用 ${patch.subAgentModel}`);
+        } else if (patch.difficultyPreset) {
+          const presetLabels: Record<string, string> = {
+            balanced: '均衡智能',
+            speed: '极致速度',
+            quality: '顶尖质量',
+            hybrid: '跨通道混编',
+          };
+          notify(`编排自动难度策略已切至「${presetLabels[patch.difficultyPreset] || patch.difficultyPreset}」`);
+        } else if (patch.subAgentModelMode === 'auto_difficulty') {
+          notify('编排模式：已开启主对话按任务难度自动分配子代理模型');
+        } else if (patch.enabled === true) {
+          notify('已开启多代理编排模式');
+        }
+      } catch (err) {
+        setSettings((current) => (current === optimistic ? settings : current));
+        notify(`更新编排模式失败：${(err as Error).message}`);
+      }
+    },
+    [settings, notify]
   );
 
   const handleStopRun = useCallback(
@@ -1783,7 +1853,8 @@ export const App: React.FC = () => {
       try {
         const res = await api.mergeWorktree(threadId, true);
         if (res.ok) {
-          notify(`已将 Worktree 改动安全合并至主分支${res.commit ? ` (${res.commit.slice(0, 7)})` : ''}`);
+          notify(res.warning || `已将 Worktree 改动安全合并至主分支${res.commit ? ` (${res.commit.slice(0, 7)})` : ''}`);
+          if (res.cleanup && !res.cleanup.removed_worktree) return;
           setYoloArtifacts((prev) =>
             prev.map((c) => (c.threadId === threadId ? { ...c, gitDiff: null } : c))
           );
@@ -1989,7 +2060,7 @@ export const App: React.FC = () => {
           <div className="brand-title">
             <span className="brand-word">Corda</span>
             <span className="mini-chip mono" style={{ fontSize: 9.5, padding: '0 5px', color: 'var(--primary)' }}>
-              2.0
+              {release}
             </span>
             <span className="mini-chip brand-theme-chip" style={{ fontSize: 10, padding: '0 6px' }}>
               {themeBadgeLabel}
@@ -2118,11 +2189,11 @@ export const App: React.FC = () => {
               setShowV2Hub(true);
               refreshV2State();
             }}
-            title="Corda 2.0 指挥中枢（待你拍板、定时自动化、SSH 算力主机、三层扩展 HUD、后台引擎与 Worktree）"
+            title="Corda 指挥中枢（待你拍板、执行时间线、定时自动化、SSH 算力主机、三层扩展 HUD、后台引擎与 Worktree）"
           >
             <BellRing size={12.5} />
             <span className="topbar-btn-label" style={{ fontSize: 12 }}>
-              {needsYouCount > 0 ? `待拍板 (${needsYouCount})` : '2.0 中枢'}
+              {needsYouCount > 0 ? `待拍板 (${needsYouCount})` : '指挥中枢'}
             </span>
           </button>
 
@@ -2193,6 +2264,19 @@ export const App: React.FC = () => {
             {yoloEnabled && unreadFinalCount > 0 && !showTelemetry && (
               <span className="topbar-rail-dot" aria-hidden="true" />
             )}
+          </button>
+
+          <button
+            type="button"
+            className="prism-btn topbar-import-btn"
+            style={{ height: 29, padding: '0 9px' }}
+            data-testid="import-agents-btn"
+            onClick={() => setShowImportModal(true)}
+            title="导入其他 Agent 对话（Antigravity / Codex / Claude Code / Cursor / 文件）"
+            aria-label="导入其他 Agent 对话"
+          >
+            <FolderDown size={13} color="var(--primary)" />
+            <span className="topbar-btn-label" style={{ fontSize: 12 }}>导入对话</span>
           </button>
 
           <button
@@ -2301,6 +2385,7 @@ export const App: React.FC = () => {
             notify('已删除该子对话');
           }}
           onNewSubThread={() => setShowNewSub(true)}
+          onImportConversations={() => setShowImportModal(true)}
           onRunSleepCycle={async () => {
             try {
               await api.triggerSleepCycle(true);
@@ -2330,6 +2415,10 @@ export const App: React.FC = () => {
             queuedItems={queuesByThread[currentThread.id] || []}
             nonBlockingMain={settings.orchestration?.nonBlockingMain !== false}
             maxMainConcurrency={settings.orchestration?.maxMainConcurrency ?? 4}
+            orchestration={settings.orchestration}
+            defaultSubProvider={settings.providers.defaultSubProvider}
+            defaultSubModel={settings.providers.defaultSubModel}
+            onUpdateOrchestration={handleUpdateOrchestration}
             isRunning={activeRuns.has(currentThread.id)}
             activeRuns={activeRuns}
             mode={resolvedMode}
@@ -2345,6 +2434,11 @@ export const App: React.FC = () => {
             onPromoteQueueItem={handlePromoteQueueItem}
             onUpdateThread={async (patch) => {
               await api.updateThread(currentThread.id, patch);
+              if (currentThread.kind === 'main' && patch.provider && patch.model) {
+                const nextProviders = { defaultMainProvider: patch.provider, defaultMainModel: patch.model };
+                setSettings((s) => (s ? { ...s, providers: { ...s.providers, ...nextProviders } } : s));
+                api.updateSettings({ providers: nextProviders }).catch(() => {});
+              }
             }}
             onSelectThread={selectThreadAndChat}
             onCompactThread={async () => {
@@ -2383,6 +2477,10 @@ export const App: React.FC = () => {
             queuedItems={queuesByThread[currentThread.id] || []}
             nonBlockingMain={settings.orchestration?.nonBlockingMain !== false}
             maxMainConcurrency={settings.orchestration?.maxMainConcurrency ?? 4}
+            orchestration={settings.orchestration}
+            defaultSubProvider={settings.providers.defaultSubProvider}
+            defaultSubModel={settings.providers.defaultSubModel}
+            onUpdateOrchestration={handleUpdateOrchestration}
             isRunning={activeRuns.has(currentThread.id)}
             mode={resolvedMode}
             accent={settings.theme.accent}
@@ -2393,6 +2491,11 @@ export const App: React.FC = () => {
             onPromoteQueueItem={handlePromoteQueueItem}
             onUpdateThread={async (patch) => {
               await api.updateThread(currentThread.id, patch);
+              if (currentThread.kind === 'main' && patch.provider && patch.model) {
+                const nextProviders = { defaultMainProvider: patch.provider, defaultMainModel: patch.model };
+                setSettings((s) => (s ? { ...s, providers: { ...s.providers, ...nextProviders } } : s));
+                api.updateSettings({ providers: nextProviders }).catch(() => {});
+              }
             }}
             onDeleteThread={async () => {
               if (currentThread.kind === 'main') return;
@@ -2436,6 +2539,7 @@ export const App: React.FC = () => {
           />
         ))}
 
+      <React.Suspense fallback={<div role="status">正在加载…</div>}>
       {activeTab === 'board' && (
         <CollabBoard
           threads={threads}
@@ -2539,6 +2643,7 @@ export const App: React.FC = () => {
           onDeleteDraft={handleDeleteSkillDraft}
         />
       )}
+      </React.Suspense>
       </ErrorBoundary>
 
       {/* Optional Right Panel: YOLO Output & Terminal Rail OR Standard Live Telemetry Rail */}
@@ -2622,6 +2727,7 @@ export const App: React.FC = () => {
         onSelectThread={selectThreadAndChat}
         onSwitchTab={switchTab}
         onNewSubThread={() => setShowNewSub(true)}
+        onImportConversations={() => setShowImportModal(true)}
         onRunSleepCycle={() => api.triggerSleepCycle(true).catch(() => {})}
         onOpenSettings={() => setShowSettings(true)}
         onApplyPreset={(mode, palette) => applyThemePreset(mode, palette)}
@@ -2664,6 +2770,28 @@ export const App: React.FC = () => {
           notify('手机远程控制策略已保存并生效');
         }}
         onNotify={notify}
+      />
+
+      <ImportConversationsModal
+        open={showImportModal}
+        categories={categories}
+        onClose={() => setShowImportModal(false)}
+        onImported={async (_importedThreads, summary) => {
+          notify(summary);
+          try {
+            const [tRes, mRes] = await Promise.all([
+              api.listThreads(true),
+              api.listMemories({ status: 'all' }),
+            ]);
+            setThreads(tRes.threads || []);
+            setMemories(mRes.memories || []);
+          } catch {
+            // SSE events also update threads live
+          }
+        }}
+        onOpenThread={(threadId) => {
+          selectThreadAndChat(threadId);
+        }}
       />
 
       <CordaV2ControlModal

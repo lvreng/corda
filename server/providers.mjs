@@ -8,8 +8,14 @@
  *  4. Built-in Offline Orchestration Simulator (zero-quota demos & automated E2E testing)
  */
 
+import { CORDA_VERSION } from './version.mjs';
+import { agyWaitPolicy, agyWaitStatus, validAgySession } from './agy-progress.mjs';
+import { desktopCliEnv } from './cli-env.mjs';
+import { agyModelName, readAgyCatalog } from './agy-models.mjs';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -24,6 +30,147 @@ const DEFAULT_CLAUDE_MODELS = [
   'claude-opus-4-6',
   'claude-haiku-4-5',
 ];
+
+export const MUSE_GLIMMER_TIERS = [
+  'Muse Glimmer 1.5 30B (Low)',
+  'Muse Glimmer 1.5 30B (Medium)',
+  'Muse Glimmer 1.5 30B (High)',
+  'Muse Glimmer 1.5 30B (XHigh)',
+];
+
+const OPENAI_EFFORT_SUFFIX_RE = /^(.*?)\s*\((off|minimal|low|medium|high|xhigh|extra|max|auto)\)\s*$/i;
+let cachedOpenAICompatLiveIds = [];
+
+function directHttpGetJson(targetUrl, headers = {}, timeoutMs = 2600) {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(targetUrl);
+    } catch (err) {
+      return reject(err);
+    }
+    const lib = parsed.protocol === 'https:' ? https : http;
+    const req = lib.request(
+      parsed,
+      {
+        method: 'GET',
+        headers,
+        agent: false,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        let raw = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          if (raw.length < 512 * 1024) raw += chunk;
+        });
+        res.on('end', () => {
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+            try {
+              resolve(JSON.parse(raw));
+            } catch (err) {
+              reject(new Error(`Invalid JSON from ${targetUrl}: ${err.message}`));
+            }
+          } else {
+            reject(new Error(`HTTP ${res.statusCode || 0}: ${raw.slice(0, 180)}`));
+          }
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error(`Timeout after ${timeoutMs}ms`));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function probeOpenAICompatEndpoint(baseUrlRaw, apiKey, configuredModelRaw) {
+  const baseUrl = String(baseUrlRaw || '').trim().replace(/\/+$/, '');
+  const configuredModel = String(configuredModelRaw || '').trim();
+  if (!baseUrl) {
+    return {
+      authenticated: false,
+      name: '标准 API / 本地模型 (OpenAI 兼容)',
+      status_text: '未配置兼容端点 URL（可在设置中填入 DGX Spark vLLM 或 Ollama 端点）',
+      models: configuredModel ? [configuredModel] : ['Muse Glimmer 1.5 30B (High)'],
+      default_model: configuredModel || 'Muse Glimmer 1.5 30B (High)',
+      live_ids: [],
+    };
+  }
+
+  const headers = { Accept: 'application/json' };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  let liveIds = [];
+  let reachable = false;
+  let probeError = '';
+  try {
+    const data = await directHttpGetJson(`${baseUrl}/models`, headers, 2600);
+    const arr = Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : [];
+    for (const item of arr) {
+      const id = String(item?.id || item?.name || '').trim();
+      if (id && !liveIds.includes(id)) liveIds.push(id);
+    }
+    reachable = true;
+    cachedOpenAICompatLiveIds = liveIds;
+  } catch (err) {
+    probeError = String(err?.message || '连接失败').slice(0, 100);
+  }
+
+  const hasMuseGlimmer =
+    liveIds.some((id) => /muse[-_\s]*glimmer[-_\s]*1\.5/i.test(id)) ||
+    /muse[-_\s]*glimmer[-_\s]*1\.5/i.test(configuredModel);
+  const isDgxEndpoint = /100\.70\.147\.11|spark-6110|192\.168\.31\.51|192\.168\.111\.124|dgx/i.test(baseUrl);
+
+  const models = [];
+  const pushUnique = (m) => {
+    const clean = String(m || '').trim();
+    if (clean && !models.includes(clean)) models.push(clean);
+  };
+
+  if (hasMuseGlimmer) {
+    for (const tierName of MUSE_GLIMMER_TIERS) pushUnique(tierName);
+  }
+  if (configuredModel) pushUnique(configuredModel);
+  for (const id of liveIds) pushUnique(id);
+  if (models.length === 0) {
+    pushUnique('Muse Glimmer 1.5 30B (High)');
+  }
+
+  const defaultModel =
+    configuredModel && models.includes(configuredModel)
+      ? configuredModel
+      : hasMuseGlimmer
+        ? 'Muse Glimmer 1.5 30B (High)'
+        : models[0];
+
+  const providerName =
+    hasMuseGlimmer && isDgxEndpoint
+      ? 'DGX Spark · Muse Glimmer 1.5 (vLLM)'
+      : hasMuseGlimmer
+        ? 'Muse Glimmer 1.5 (OpenAI/vLLM)'
+        : '标准 API / 本地模型 (OpenAI 兼容)';
+
+  // External cloud endpoints (e.g. api.openai.com) may require API key or block /models without key
+  const isCloudWithKey = !reachable && Boolean(apiKey) && !/^(https?:\/\/)?(127\.|localhost|10\.|192\.168\.|100\.)/i.test(baseUrl);
+  const authenticated = reachable || isCloudWithKey;
+
+  const statusText = reachable
+    ? `已连通 · ${baseUrl} (${liveIds.length || 1} 模型在线${hasMuseGlimmer ? ' · 支持四档可控推理 + 多模态 + 工具流' : ''})`
+    : isCloudWithKey
+      ? `已配置密钥端点 · ${baseUrl}`
+      : `端点未就绪：${baseUrl} (${probeError || '请确认 vLLM / API 服务已启动'})`;
+
+  return {
+    authenticated,
+    name: providerName,
+    status_text: statusText,
+    models,
+    default_model: defaultModel,
+    live_ids: liveIds,
+  };
+}
 
 const RATE_LIMIT_RE = /(?:429|503|rate[_\s-]?limit|quota|usage\s+limit|exhausted|too\s+many\s+requests|credit\s+balance|at\s+capacity|overloaded|try\s+a\s+different\s+model|service\s+unavailable)/i;
 
@@ -40,29 +187,6 @@ function buildCordaChildEnv(threadId = '') {
     ...(threadId ? { CORDA_THREAD_ID: String(threadId) } : {}),
   };
 }
-
-const DEFAULT_ANTIGRAVITY_MODELS = [
-  'Gemini 4 Carbon (Low)',
-  'Gemini 4 Carbon (Medium)',
-  'Gemini 4 Carbon (High)',
-  'Gemini 4 Neon (Low)',
-  'Gemini 4 Neon (Medium)',
-  'Gemini 4 Neon (High)',
-  'Gemini 4 Neon (XHigh)',
-  'Gemini 4 Hydrogen (Low)',
-  'Gemini 4 Hydrogen (Medium)',
-  'Gemini 4 Hydrogen (High)',
-  'Gemini 4 Hydrogen (XHigh)',
-  'Orchestrator (Neon)',
-  'Orchestrator (Carbon)',
-  'Orchestrator (Argon)',
-  'Claude Sonnet 5.5 (Low)',
-  'Claude Sonnet 5.5 (Medium)',
-  'Claude Sonnet 5.5 (High)',
-  'Claude Opus 5.5 (Low)',
-  'Claude Opus 5.5 (Medium)',
-  'Claude Opus 5.5 (High)',
-];
 
 function findBinary(candidates) {
   const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
@@ -146,6 +270,9 @@ function readCodexModelsCatalog() {
 
 let cachedStatus = null;
 let cachedAt = 0;
+export function invalidateProviderStatus() {
+  cachedStatus = null;
+}
 let cachedQuota = null;
 let cachedQuotaAt = 0;
 
@@ -172,11 +299,12 @@ async function fetchCodexQuota(codexBin) {
   if (!codexBin) {
     return { quotas: [], plan: null, error: null };
   }
+  const childEnv = await desktopCliEnv();
   return await new Promise((resolve) => {
     let settled = false;
     let buf = '';
     const child = spawn(codexBin, ['app-server', '--listen', 'stdio://'], {
-      env: { ...process.env },
+      env: childEnv,
       stdio: ['pipe', 'pipe', 'ignore'],
     });
 
@@ -276,7 +404,7 @@ async function fetchCodexQuota(codexBin) {
           jsonrpc: '2.0',
           id: 1,
           method: 'initialize',
-          params: { clientInfo: { name: 'corda', version: '2.0.0' } },
+          params: { clientInfo: { name: 'corda', version: CORDA_VERSION } },
         })}\n`
       );
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} })}\n`);
@@ -362,7 +490,7 @@ export async function getQuotaStatus({ forceRefresh = false } = {}) {
     let agyError = '';
     if (!agyBin) return { quotas: agyQuotas, error: null };
     try {
-      const { stdout } = await execFileAsync(agyBin, ['usage'], { timeout: 6500 });
+      const { stdout } = await execFileAsync(agyBin, ['usage'], { env: await desktopCliEnv(), timeout: 6500, killSignal: 'SIGKILL' });
       for (const rawLine of String(stdout || '').split(/\r?\n/)) {
         // Strip carriage-return spinner frames if any
         const cleaned = rawLine.includes('\r') ? rawLine.split('\r').pop() || '' : rawLine;
@@ -407,7 +535,7 @@ export async function getQuotaStatus({ forceRefresh = false } = {}) {
   return cachedQuota;
 }
 
-export async function getProvidersStatus({ forceRefresh = false } = {}) {
+export async function getProvidersStatus({ forceRefresh = false, refreshModels = forceRefresh } = {}) {
   const now = Date.now();
   if (!forceRefresh && cachedStatus && now - cachedAt < 30000) {
     return cachedStatus;
@@ -417,6 +545,8 @@ export async function getProvidersStatus({ forceRefresh = false } = {}) {
   const agyBin = resolveAgyBinary();
   const codexBin = resolveCodexBinary();
   const claudeBin = resolveClaudeBinary();
+
+  const catalogRequest = readAgyCatalog(agyBin, refreshModels);
 
   // Check Claude Code CLI
   let claudeVersion = null;
@@ -472,6 +602,19 @@ export async function getProvidersStatus({ forceRefresh = false } = {}) {
     }
   }
 
+  const openaiCompatStatus = await probeOpenAICompatEndpoint(
+    settings.providers.openaiCompatBaseUrl,
+    settings.providers.openaiCompatApiKey || '',
+    settings.providers.openaiCompatModel
+  );
+
+  const catalog = await catalogRequest;
+  const preferred = settings.providers.defaultMainProvider === 'antigravity'
+    ? settings.providers.defaultMainModel
+    : settings.providers.defaultSubProvider === 'antigravity' ? settings.providers.defaultSubModel : '';
+  const agyDefault = [agyModelName(preferred, catalog.models), 'Gemini Carbon (Medium)', 'Gemini Neon (High)']
+    .find((name) => catalog.models.includes(name)) || catalog.models[0];
+  const source = { cli: '实时目录', cache: '刷新失败，使用上次目录', builtin: '内置备选目录' }[catalog.source];
   cachedStatus = {
     checked_at: new Date().toISOString(),
     providers: [
@@ -483,10 +626,12 @@ export async function getProvidersStatus({ forceRefresh = false } = {}) {
         authenticated: agyReady,
         binary: agyBin,
         version: agyVersion,
-        status_text: agyAuthHint,
+        status_text: `${agyAuthHint} · ${source}`,
         login_command: 'agy',
-        models: DEFAULT_ANTIGRAVITY_MODELS,
-        default_model: settings.providers.defaultMainModel || 'Gemini 4 Carbon (Medium)',
+        models: catalog.models,
+        catalog_source: catalog.source,
+        catalog_updated_at: catalog.fetchedAt || null,
+        default_model: agyDefault,
       },
       {
         id: 'codex',
@@ -516,18 +661,16 @@ export async function getProvidersStatus({ forceRefresh = false } = {}) {
       },
       {
         id: 'openai_compat',
-        name: '标准 API / 本地模型 (OpenAI 兼容)',
+        name: openaiCompatStatus.name,
         channel: 'standard_api',
         installed: true,
-        authenticated: Boolean(settings.providers.openaiCompatBaseUrl),
+        authenticated: openaiCompatStatus.authenticated,
         binary: null,
         version: 'HTTP SSE',
-        status_text: settings.providers.openaiCompatBaseUrl
-          ? `端点：${settings.providers.openaiCompatBaseUrl}`
-          : '未配置兼容端点',
+        status_text: openaiCompatStatus.status_text,
         login_command: null,
-        models: [settings.providers.openaiCompatModel || 'qwen2.5:14b', 'gpt-4.1', 'deepseek-chat'],
-        default_model: settings.providers.openaiCompatModel || 'qwen2.5:14b',
+        models: openaiCompatStatus.models,
+        default_model: openaiCompatStatus.default_model,
       },
       {
         id: 'simulator',
@@ -625,6 +768,9 @@ async function runAntigravity({
   }
 
   const settings = getSettings();
+  model = agyModelName(model);
+  const childEnv = await desktopCliEnv(buildCordaChildEnv(threadId));
+  if (signal?.aborted) throw new Error('执行已取消');
   const permMode = String(settings.providers?.agyPermissionMode || 'sandbox').trim().toLowerCase();
 
   // Guard against Linux MAX_ARG_STRLEN (128KB per argv entry) so huge contexts never crash with E2BIG
@@ -658,7 +804,7 @@ async function runAntigravity({
   return await new Promise((resolve, reject) => {
     const child = spawn(agyBin, args, {
       cwd: cwd && fs.existsSync(cwd) ? cwd : process.cwd(),
-      env: buildCordaChildEnv(threadId),
+      env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
     });
@@ -712,32 +858,31 @@ async function runAntigravity({
       }, 1500).unref?.();
     };
 
-    const IDLE_STALL_SEC = Number(process.env.CORDA_IDLE_STALL_SEC || 240);
+    const waitPolicy = agyWaitPolicy();
     const watchdogTimer = setInterval(() => {
       if (settled) return;
       const now = Date.now();
-      const idleSec = Math.floor((now - lastActivityAt) / 1000);
-      const elapsedSec = Math.floor((now - startedAt) / 1000);
-      if (idleSec >= IDLE_STALL_SEC) {
-        settled = true;
-        cleanup();
-        killChildSafe();
-        reject(
-          new Error(
-            `Antigravity CLI 连续 ${idleSec}s 无任何输出响应（总耗时 ${elapsedSec}s），已自动中止防止永久卡死。若正在执行文件修改，建议在设置中切换为「自动执行模式 (--mode auto)」或使用响应更快的模型后重试。`
-          )
-        );
+      const idle = Math.floor((now - lastActivityAt) / 1000);
+      if (!idle) return;
+      const elapsed = Math.floor((now - startedAt) / 1000);
+      const progress = agyWaitStatus(toolSteps, idle, elapsed, waitPolicy);
+      if (!progress.expired) {
+        if (idle >= 15) onStatus?.(progress);
         return;
       }
-      if (idleSec >= 15) {
-        const lastTool = toolSteps[toolSteps.length - 1];
-        const hint =
-          lastTool && lastTool.state !== 'DONE'
-            ? `工具 ${lastTool.name} 执行中 · ${elapsedSec}s`
-            : `深度推演中 · ${elapsedSec}s`;
-        onStatus?.({ stage: hint, elapsed_sec: elapsedSec, idle_sec: idleSec });
-      }
-    }, 15000);
+      settled = true;
+      cleanup();
+      killChildSafe();
+      const reason = progress.web ? '网页检索' : progress.pending_tools ? '工具执行' : '模型响应';
+      const error = new Error(
+        `Antigravity ${reason}超时，连续 ${idle}s 无新进展，已用 ${elapsed}s。` +
+        `记录了 ${toolSteps.length} 个工具步骤，请先核对已有成果。`
+      );
+      error.code = 'AGY_IDLE_TIMEOUT';
+      error.toolCount = toolSteps.length;
+      if (validAgySession(conversationId)) error.externalSessionId = conversationId;
+      reject(error);
+    }, waitPolicy.pollMs);
     watchdogTimer.unref?.();
 
     const onAbort = () => {
@@ -752,6 +897,8 @@ async function runAntigravity({
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
+    const stepStates = new Map();
+    let connected = false;
     const recordToolStep = (su) => {
       const name = su.tool_name || su.tool_info?.name || su.step_type || 'tool';
       const idx = su.step_index;
@@ -836,8 +983,17 @@ async function runAntigravity({
       if (!trimmed || !trimmed.startsWith('{')) return;
       try {
         const evt = JSON.parse(trimmed);
+        const session = evt.conversation_id || evt.init?.conversation_id ||
+          evt.step_update?.conversation_id || evt.result?.conversation_id;
+        if (externalSessionId && session && session !== externalSessionId) {
+          finalError = 'Antigravity 返回了不同的会话，已停止继续。请核对原任务。';
+          killChildSafe();
+          return;
+        }
+        if (session) conversationId = session;
         if (evt.event === 'init') {
-          if (evt.conversation_id) conversationId = evt.conversation_id;
+          if (!connected) lastActivityAt = Date.now();
+          connected = true;
           onStatus?.({
             stage: 'connected',
             provider: 'antigravity',
@@ -846,7 +1002,14 @@ async function runAntigravity({
           });
         } else if (evt.event === 'step_update' && evt.step_update) {
           const su = evt.step_update;
-          if (su.conversation_id) conversationId = su.conversation_id;
+          // Heartbeats and repeated unchanged state notifications cannot
+          // keep a hung process alive. A real delta or a changed step can.
+          const key = [su.step_index, su.step_type, su.tool_name || su.tool_info?.name].join(':');
+          const state = [su.state, su.tool_info?.output?.length, su.thinking?.length].join(':');
+          if (state !== stepStates.get(key) || su.text_delta || su.thought_delta || su.thinking_delta || su.output_delta) {
+            lastActivityAt = Date.now();
+            stepStates.set(key, state);
+          }
           const tDelta =
             su.thought_delta ||
             su.thinking_delta ||
@@ -893,7 +1056,7 @@ async function runAntigravity({
           }
         } else if (evt.event === 'result' && evt.result) {
           const r = evt.result;
-          if (r.conversation_id) conversationId = r.conversation_id;
+          lastActivityAt = Date.now();
           if (r.usage) usage = { ...usage, ...r.usage };
           resultStatus = String(r.status || '');
           if (r.status === 'ERROR' || r.error) {
@@ -921,7 +1084,7 @@ async function runAntigravity({
     };
 
     child.stdout.on('data', (chunk) => {
-      lastActivityAt = Date.now();
+      if (settled) return;
       stdoutBuf += chunk.toString('utf8');
       const lines = stdoutBuf.split('\n');
       stdoutBuf = lines.pop() || '';
@@ -952,6 +1115,11 @@ async function runAntigravity({
       if (stdoutBuf.trim()) handleLine(stdoutBuf);
       if (finalError) {
         return rejectWithSession(finalError);
+      }
+
+      if (externalSessionId && !_recoveryAttempted &&
+          (code !== 0 || !/^(SUCCESS|DONE|COMPLETED)$/i.test(resultStatus) || !(finalResultText || lastPlannerStepText.trim()))) {
+        return rejectWithSession('原会话未返回完整的成功结果，已保留下游任务等待状态。请核对执行记录。');
       }
 
       const rawAccum = text.trim();
@@ -1124,10 +1292,12 @@ async function runCodex({
     args.push('--ephemeral', '-');
   }
 
+  const childEnv = await desktopCliEnv(buildCordaChildEnv(cordaThreadId));
+  if (signal?.aborted) throw new Error('生成已被用户中止');
   return await new Promise((resolve, reject) => {
     const child = spawn(codexBin, args, {
       cwd: cwd && fs.existsSync(cwd) ? cwd : process.cwd(),
-      env: buildCordaChildEnv(cordaThreadId),
+      env: childEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: true,
     });
@@ -1373,79 +1543,660 @@ async function runCodex({
 }
 
 /**
- * Standard OpenAI-Compatible Chat Completions Streaming API (official OpenAI API / Ollama / LM Studio / vLLM).
+ * Resolve display model label (e.g. `Muse Glimmer 1.5 30B (High)`) into exact API model ID + `reasoning_effort`.
  */
-async function runOpenAICompat({ prompt, systemPrompt, model, onDelta, onThinking, signal }) {
-  const settings = getSettings();
-  const baseUrl = (settings.providers.openaiCompatBaseUrl || '').replace(/\/+$/, '');
-  const apiKey = settings.providers.openaiCompatApiKey || process.env.OPENAI_API_KEY || '';
-  if (!baseUrl) {
-    throw new Error('未配置 OpenAI 兼容端点 URL，请在设置中填写。');
+export function resolveOpenAICompatModelAndEffort(requestedModelRaw, explicitEffort = '', liveIds = []) {
+  const requested = String(requestedModelRaw || '').trim();
+  const m = OPENAI_EFFORT_SUFFIX_RE.exec(requested);
+  const baseFamily = m ? m[1].trim() : requested;
+  const rawSuffix = m ? m[2].toLowerCase() : '';
+  const mapTier = (t) => {
+    const k = String(t || '').toLowerCase();
+    if (k === 'extra' || k === 'max' || k === 'xhigh') return 'xhigh';
+    if (k === 'high') return 'high';
+    if (k === 'medium' || k === 'med') return 'medium';
+    if (k === 'low' || k === 'minimal' || k === 'off') return 'low';
+    return '';
+  };
+  const suffixEffort = mapTier(rawSuffix);
+  const fallbackEffort = mapTier(explicitEffort);
+
+  const isMuseGlimmer =
+    /muse[\s_-]*glimmer[\s_-]*1\.5/i.test(baseFamily) || /muse[\s_-]*glimmer[\s_-]*1\.5/i.test(requested);
+
+  if (isMuseGlimmer) {
+    const knownLive = liveIds.length > 0 ? liveIds : cachedOpenAICompatLiveIds;
+    const apiModel =
+      knownLive.find((id) => id === requested) ||
+      knownLive.find((id) => id === baseFamily) ||
+      knownLive.find((id) => id === 'muse-glimmer-1.5-30b') ||
+      knownLive.find((id) => /muse[-_]?glimmer[-_]?1\.5/i.test(id)) ||
+      'muse-glimmer-1.5-30b';
+    return {
+      apiModel,
+      isMuseGlimmer: true,
+      reasoningEffort: suffixEffort || fallbackEffort || 'high',
+    };
   }
 
-  const headers = { 'Content-Type': 'application/json' };
-  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const knownLive = liveIds.length > 0 ? liveIds : cachedOpenAICompatLiveIds;
+  const apiModel =
+    knownLive.includes(requested)
+      ? requested
+      : m && knownLive.includes(baseFamily)
+        ? baseFamily
+        : baseFamily || requested;
 
-  const res = await fetch(`${baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers,
-    signal,
-    body: JSON.stringify({
-      model: model || settings.providers.openaiCompatModel,
-      stream: true,
-      messages: [
-        ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
-        { role: 'user', content: prompt },
-      ],
-    }),
-  });
+  return {
+    apiModel,
+    isMuseGlimmer: false,
+    reasoningEffort: suffixEffort || '',
+  };
+}
 
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new Error(`OpenAI-Compatible API HTTP ${res.status}: ${body.slice(0, 300)}`);
-  }
+const IMAGE_MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = '';
-  let text = '';
-  let thinking = '';
+function buildOpenAICompatUserContent(promptText, userText = '', cwd = '') {
+  const scanSource = String(userText || '');
+  if (!scanSource) return promptText;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    const lines = buf.split('\n');
-    buf = lines.pop() || '';
-    for (const line of lines) {
-      const t = line.trim();
-      if (!t.startsWith('data:')) continue;
-      const payload = t.slice(5).trim();
-      if (payload === '[DONE]') continue;
+  const foundPaths = [];
+  const pathRe = /(?:file:\/\/)?((?:\/|\.\.?\/)[^\s"'`<>()[\]]+\.(?:png|jpg|jpeg|webp|gif))/gi;
+  let match;
+  while ((match = pathRe.exec(scanSource)) !== null) {
+    const rawP = match[1];
+    const resolved = path.isAbsolute(rawP) ? rawP : path.resolve(cwd || process.cwd(), rawP);
+    if (!foundPaths.includes(resolved) && fs.existsSync(resolved)) {
       try {
-        const json = JSON.parse(payload);
-        const delta = json.choices?.[0]?.delta;
-        if (delta?.reasoning_content) {
-          thinking += delta.reasoning_content;
-          onThinking?.(delta.reasoning_content);
-        }
-        if (delta?.content) {
-          text += delta.content;
-          onDelta?.(delta.content);
+        const st = fs.statSync(resolved);
+        if (st.isFile() && st.size > 0 && st.size <= 10 * 1024 * 1024) {
+          foundPaths.push(resolved);
         }
       } catch {
-        // ignore partial chunk
+        // ignore unreadable file
       }
+    }
+    if (foundPaths.length >= 4) break;
+  }
+
+  if (foundPaths.length === 0) return promptText;
+
+  const parts = [];
+  for (const imgPath of foundPaths) {
+    try {
+      const ext = path.extname(imgPath).toLowerCase();
+      const mime = IMAGE_MIME_BY_EXT[ext] || 'image/png';
+      const b64 = fs.readFileSync(imgPath).toString('base64');
+      parts.push({
+        type: 'image_url',
+        image_url: { url: `data:${mime};base64,${b64}` },
+      });
+    } catch {
+      // ignore failed image read
+    }
+  }
+  if (parts.length === 0) return promptText;
+  parts.push({ type: 'text', text: promptText });
+  return parts;
+}
+
+const OPENAI_COMPAT_AGENT_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'run_command',
+      description: 'Execute a non-interactive bash command in the workspace (or bound remote compute host) and return stdout/stderr.',
+      parameters: {
+        type: 'object',
+        properties: {
+          command: { type: 'string', description: 'Exact bash command line to execute' },
+        },
+        required: ['command'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: 'Read a local text file (optionally within a line range).',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Absolute or workspace-relative file path' },
+          start_line: { type: 'integer', description: '1-based start line (optional)' },
+          end_line: { type: 'integer', description: '1-based end line inclusive (optional)' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description: 'Create or overwrite a local file with the provided text content.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Absolute or workspace-relative file path' },
+          content: { type: 'string', description: 'Full file content to write' },
+        },
+        required: ['path', 'content'],
+      },
+    },
+  },
+];
+
+function streamOpenAICompatSinglePass({ url, headers, payload, onDelta, onThinking, signal }) {
+  return new Promise((resolve, reject) => {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(url);
+    } catch (err) {
+      return reject(err);
+    }
+    const lib = parsedUrl.protocol === 'https:' ? https : http;
+    const bodyStr = JSON.stringify(payload);
+
+    const req = lib.request(
+      parsedUrl,
+      {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(bodyStr, 'utf8'),
+        },
+        agent: false,
+      },
+      (res) => {
+        res.setEncoding('utf8');
+        if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+          let errBody = '';
+          res.on('data', (c) => {
+            if (errBody.length < 4096) errBody += c;
+          });
+          res.on('end', () => {
+            const err = new Error(`OpenAI-Compatible API HTTP ${res.statusCode || 0}: ${errBody.slice(0, 360)}`);
+            err.httpStatus = res.statusCode || 0;
+            err.responseBody = errBody;
+            reject(err);
+          });
+          return;
+        }
+
+        let buf = '';
+        let text = '';
+        let thinking = '';
+        let usage = null;
+        const toolCallsByIdx = new Map();
+
+        const processLine = (line) => {
+          const t = line.trim();
+          if (!t.startsWith('data:')) return;
+          const rawJson = t.slice(5).trim();
+          if (!rawJson || rawJson === '[DONE]') return;
+          try {
+            const json = JSON.parse(rawJson);
+            if (json.usage) {
+              const pTok = Number(json.usage.prompt_tokens || 0);
+              const cTok = Number(json.usage.completion_tokens || 0);
+              const rTok = Number(json.usage.completion_tokens_details?.reasoning_tokens || 0);
+              usage = {
+                input_tokens: pTok,
+                output_tokens: cTok,
+                thinking_tokens: rTok,
+                total_tokens: Number(json.usage.total_tokens || pTok + cTok),
+              };
+            }
+            const delta = json.choices?.[0]?.delta;
+            if (!delta) return;
+            const rDelta = delta.reasoning_content ?? delta.reasoning;
+            if (rDelta) {
+              thinking += rDelta;
+              onThinking?.(rDelta);
+            }
+            if (delta.content) {
+              text += delta.content;
+              onDelta?.(delta.content);
+            }
+            if (Array.isArray(delta.tool_calls)) {
+              for (const tc of delta.tool_calls) {
+                const idx = typeof tc.index === 'number' ? tc.index : 0;
+                let cur = toolCallsByIdx.get(idx);
+                if (!cur) {
+                  cur = {
+                    id: tc.id || `call_${idx}_${Date.now()}`,
+                    type: 'function',
+                    function: { name: '', arguments: '' },
+                  };
+                  toolCallsByIdx.set(idx, cur);
+                }
+                if (tc.id) cur.id = tc.id;
+                if (tc.function?.name) cur.function.name += tc.function.name;
+                if (tc.function?.arguments) cur.function.arguments += tc.function.arguments;
+              }
+            }
+          } catch {
+            // ignore partial / non-JSON SSE frame
+          }
+        };
+
+        res.on('data', (chunk) => {
+          buf += chunk;
+          const lines = buf.split('\n');
+          buf = lines.pop() || '';
+          for (const l of lines) processLine(l);
+        });
+
+        res.on('end', () => {
+          if (buf.trim()) processLine(buf);
+          const toolCalls = [...toolCallsByIdx.entries()]
+            .sort((a, b) => a[0] - b[0])
+            .map(([, v]) => v)
+            .filter((v) => v.function.name);
+          resolve({ text, thinking, toolCalls, usage });
+        });
+
+        res.on('error', reject);
+      }
+    );
+
+    const onAbort = () => {
+      req.destroy(new Error('生成已被用户中止'));
+    };
+    if (signal) {
+      if (signal.aborted) {
+        req.destroy();
+        return reject(new Error('生成已被用户中止'));
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    req.on('close', () => {
+      signal?.removeEventListener?.('abort', onAbort);
+    });
+    req.on('error', (err) => {
+      signal?.removeEventListener?.('abort', onAbort);
+      reject(err);
+    });
+
+    req.write(bodyStr);
+    req.end();
+  });
+}
+
+async function executeOpenAICompatTool(tc, { safeCwd, threadId, targetHost, stepIndex, onStatus, onToolStep }) {
+  const fnName = tc.function?.name || 'tool';
+  let args = {};
+  try {
+    args = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {};
+  } catch (err) {
+    return {
+      output: `Invalid JSON tool arguments: ${err.message}`,
+      step: {
+        step_index: stepIndex,
+        provider: 'openai_compat',
+        name: fnName,
+        command: String(tc.function?.arguments || '').slice(0, 200),
+        state: 'ERROR',
+        error: `JSON parse error: ${err.message}`,
+        output_preview: '',
+        ts: new Date().toISOString(),
+      },
+    };
+  }
+
+  const startedAt = Date.now();
+  if (fnName === 'run_command') {
+    const cmd = String(args.command || '').trim();
+    onStatus?.({ stage: `执行命令：${cmd.slice(0, 56)}`, tool_name: 'run_command', command: cmd });
+    const runningStep = {
+      step_index: stepIndex,
+      provider: 'openai_compat',
+      name: 'run_command',
+      command: cmd.slice(0, 400),
+      state: 'RUNNING',
+      output_preview: '',
+      error: '',
+      ts: new Date().toISOString(),
+    };
+    onToolStep?.(runningStep);
+
+    let exitCode = 0;
+    let stdout = '';
+    let stderr = '';
+    if (targetHost && targetHost !== 'local') {
+      const remoteRes = await execOnComputeHost(targetHost, cmd, { cwd: '', timeoutMs: 45000 });
+      exitCode = remoteRes.exit_code;
+      stdout = remoteRes.stdout || '';
+      stderr = remoteRes.stderr || '';
+    } else {
+      try {
+        const res = await execFileAsync('/bin/bash', ['-lc', cmd], {
+          cwd: safeCwd,
+          env: buildCordaChildEnv(threadId),
+          timeout: 45000,
+          maxBuffer: 2 * 1024 * 1024,
+        });
+        stdout = String(res.stdout || '').trimEnd();
+        stderr = String(res.stderr || '').trimEnd();
+      } catch (err) {
+        exitCode = Number(err?.code) || 1;
+        stdout = String(err?.stdout || '').trimEnd();
+        stderr = String(err?.stderr || err?.message || '').trimEnd();
+      }
+    }
+
+    const durationSec = +((Date.now() - startedAt) / 1000).toFixed(2);
+    const combined = [stdout, stderr ? `[stderr]\n${stderr}` : ''].filter(Boolean).join('\n').trim();
+    const doneStep = {
+      ...runningStep,
+      state: exitCode === 0 ? 'DONE' : 'ERROR',
+      output_preview: (combined || `(exit ${exitCode})`).slice(0, 800),
+      error: exitCode !== 0 ? (stderr || `exit code ${exitCode}`).slice(0, 260) : '',
+      duration_seconds: durationSec,
+    };
+    onToolStep?.(doneStep);
+    onStatus?.({ stage: `已完成命令：${cmd.slice(0, 48)}`, tool_name: 'run_command', state: doneStep.state });
+    return {
+      output: `exit_code: ${exitCode}\n${(combined || '(no output)').slice(0, 24000)}`,
+      step: doneStep,
+    };
+  }
+
+  if (fnName === 'read_file') {
+    const rawPath = String(args.path || '').trim();
+    const fullPath = path.isAbsolute(rawPath) ? rawPath : path.resolve(safeCwd, rawPath);
+    onStatus?.({ stage: `读取文件：${path.basename(fullPath)}`, tool_name: 'read_file' });
+    try {
+      const content = fs.readFileSync(fullPath, 'utf8');
+      const allLines = content.split('\n');
+      const sLine = Math.max(1, Number(args.start_line) || 1);
+      const eLine = Math.min(allLines.length, Number(args.end_line) || sLine + 399);
+      const sliced = allLines
+        .slice(sLine - 1, eLine)
+        .map((l, idx) => `${sLine + idx}: ${l}`)
+        .join('\n')
+        .slice(0, 32000);
+      const step = {
+        step_index: stepIndex,
+        provider: 'openai_compat',
+        name: 'read_file',
+        command: `${fullPath} (L${sLine}-L${eLine})`,
+        state: 'DONE',
+        output_preview: sliced.slice(0, 600),
+        error: '',
+        duration_seconds: +((Date.now() - startedAt) / 1000).toFixed(2),
+        ts: new Date().toISOString(),
+      };
+      onToolStep?.(step);
+      return {
+        output: `File: ${fullPath} (showing lines ${sLine}-${eLine} of ${allLines.length})\n${sliced}`,
+        step,
+      };
+    } catch (err) {
+      const step = {
+        step_index: stepIndex,
+        provider: 'openai_compat',
+        name: 'read_file',
+        command: fullPath,
+        state: 'ERROR',
+        output_preview: '',
+        error: err.message,
+        ts: new Date().toISOString(),
+      };
+      onToolStep?.(step);
+      return { output: `Error reading ${fullPath}: ${err.message}`, step };
+    }
+  }
+
+  if (fnName === 'write_file') {
+    const rawPath = String(args.path || '').trim();
+    const fullPath = path.isAbsolute(rawPath) ? rawPath : path.resolve(safeCwd, rawPath);
+    const fileContent = String(args.content ?? '');
+    onStatus?.({ stage: `写入文件：${path.basename(fullPath)}`, tool_name: 'write_file' });
+    try {
+      fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+      fs.writeFileSync(fullPath, fileContent, 'utf8');
+      const step = {
+        step_index: stepIndex,
+        provider: 'openai_compat',
+        name: 'write_file',
+        command: `${fullPath} (${Buffer.byteLength(fileContent, 'utf8')} bytes)`,
+        state: 'DONE',
+        output_preview: `Wrote ${Buffer.byteLength(fileContent, 'utf8')} bytes to ${fullPath}`,
+        error: '',
+        duration_seconds: +((Date.now() - startedAt) / 1000).toFixed(2),
+        ts: new Date().toISOString(),
+      };
+      onToolStep?.(step);
+      return { output: `Successfully wrote ${Buffer.byteLength(fileContent, 'utf8')} bytes to ${fullPath}`, step };
+    } catch (err) {
+      const step = {
+        step_index: stepIndex,
+        provider: 'openai_compat',
+        name: 'write_file',
+        command: fullPath,
+        state: 'ERROR',
+        output_preview: '',
+        error: err.message,
+        ts: new Date().toISOString(),
+      };
+      onToolStep?.(step);
+      return { output: `Error writing ${fullPath}: ${err.message}`, step };
     }
   }
 
   return {
-    text: text.trim(),
-    thinking: thinking.trim(),
-    externalSessionId: '',
-    usage: { input_tokens: Math.ceil(prompt.length / 3), output_tokens: Math.ceil(text.length / 3), total_tokens: 0 },
+    output: `Unsupported tool: ${fnName}`,
+    step: {
+      step_index: stepIndex,
+      provider: 'openai_compat',
+      name: fnName,
+      command: '',
+      state: 'ERROR',
+      error: `Unsupported tool: ${fnName}`,
+      output_preview: '',
+      ts: new Date().toISOString(),
+    },
+  };
+}
+
+/**
+ * Standard OpenAI-Compatible Chat Completions Streaming API (vLLM / Muse Glimmer 1.5 / OpenAI API / Ollama / LM Studio).
+ * Supports:
+ *  - Direct proxy-safe HTTP(S) streaming (Tailscale / LAN / localhost friendly)
+ *  - Controllable reasoning tiers (`Low` / `Medium` / `High` / `XHigh` -> `reasoning_effort`)
+ *  - Dual thinking stream fields (`delta.reasoning` & `delta.reasoning_content`)
+ *  - Multimodal local image attachment (`image_url` base64 data URI)
+ *  - Multi-turn agentic tool loop (`run_command`, `read_file`, `write_file`) for coding & terminal tasks
+ */
+async function runOpenAICompat({
+  prompt,
+  systemPrompt,
+  userText = '',
+  model,
+  effort,
+  cwd,
+  threadId = '',
+  targetHost = 'local',
+  orchestrationEnabled,
+  threadKind = 'main',
+  onDelta,
+  onThinking,
+  onStatus,
+  onToolStep,
+  signal,
+}) {
+  const settings = getSettings();
+  const baseUrl = (settings.providers.openaiCompatBaseUrl || '').replace(/\/+$/, '');
+  const apiKey = settings.providers.openaiCompatApiKey || '';
+  if (!baseUrl) {
+    throw new Error('未配置 OpenAI 兼容端点 URL，请在设置中填写。');
+  }
+
+  const chosenLabel = model || settings.providers.openaiCompatModel || 'Muse Glimmer 1.5 30B (High)';
+  const { apiModel, isMuseGlimmer, reasoningEffort } = resolveOpenAICompatModelAndEffort(chosenLabel, effort);
+  const safeCwd = cwd && fs.existsSync(cwd) ? cwd : process.cwd();
+
+  const headers = {};
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  onStatus?.({
+    stage: 'connected',
     provider: 'openai_compat',
-    model,
+    model: chosenLabel,
+    api_model: apiModel,
+    reasoning_effort: reasoningEffort || undefined,
+  });
+
+  const userContent = isMuseGlimmer
+    ? buildOpenAICompatUserContent(prompt, userText, safeCwd)
+    : prompt;
+
+  const messages = [
+    ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
+    { role: 'user', content: userContent },
+  ];
+
+  // Enable agentic tool execution in sub-threads or when Main Thread is in direct non-orchestration mode
+  let enableTools = threadKind !== 'main' || (orchestrationEnabled ?? settings.orchestration?.enabled) === false;
+  const remote = Boolean(targetHost && targetHost !== 'local');
+  const availableTools = remote
+    ? OPENAI_COMPAT_AGENT_TOOLS.filter(t => t.function.name === 'run_command')
+    : OPENAI_COMPAT_AGENT_TOOLS;
+  let sendEffort = Boolean(reasoningEffort);
+
+  let fullText = '';
+  let fullThinking = '';
+  const toolSteps = [];
+  const totalUsage = { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, total_tokens: 0 };
+  let hasRealUsage = false;
+  const MAX_ROUNDS = 10;
+
+  for (let round = 0; round < MAX_ROUNDS; round++) {
+    const payload = {
+      model: apiModel,
+      stream: true,
+      stream_options: { include_usage: true },
+      messages,
+      ...(isMuseGlimmer ? { temperature: 1.0, top_p: 0.95 } : {}),
+      ...(sendEffort && reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+      ...(enableTools ? { tools: availableTools, tool_choice: 'auto' } : {}),
+    };
+
+    let passRes;
+    try {
+      passRes = await streamOpenAICompatSinglePass({
+        url: `${baseUrl}/chat/completions`,
+        headers,
+        payload,
+        onDelta,
+        onThinking,
+        signal,
+      });
+    } catch (err) {
+      // Graceful fallback for generic OpenAI-compatible servers that don't support `tools` or `reasoning_effort`
+      if (round === 0 && err?.httpStatus === 400 && (enableTools || sendEffort)) {
+        enableTools = false;
+        sendEffort = false;
+        const fallbackPayload = {
+          model: apiModel,
+          stream: true,
+          messages: [
+            ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
+            { role: 'user', content: prompt },
+          ],
+        };
+        passRes = await streamOpenAICompatSinglePass({
+          url: `${baseUrl}/chat/completions`,
+          headers,
+          payload: fallbackPayload,
+          onDelta,
+          onThinking,
+          signal,
+        });
+      } else {
+        throw err;
+      }
+    }
+
+    if (passRes.thinking) {
+      fullThinking += (fullThinking ? '\n' : '') + passRes.thinking;
+    }
+    if (passRes.text) {
+      fullText += passRes.text;
+    }
+    if (passRes.usage) {
+      hasRealUsage = true;
+      totalUsage.input_tokens += passRes.usage.input_tokens;
+      totalUsage.output_tokens += passRes.usage.output_tokens;
+      totalUsage.thinking_tokens += passRes.usage.thinking_tokens;
+      totalUsage.total_tokens += passRes.usage.total_tokens;
+    }
+
+    if (!enableTools || !passRes.toolCalls || passRes.toolCalls.length === 0) {
+      break;
+    }
+
+    // Record assistant tool_calls turn and execute each tool
+    messages.push({
+      role: 'assistant',
+      content: passRes.text || '',
+      tool_calls: passRes.toolCalls,
+    });
+
+    if (passRes.text && !passRes.text.endsWith('\n')) {
+      fullText += '\n\n';
+      onDelta?.('\n\n');
+    }
+
+    for (const tc of passRes.toolCalls) {
+      if (!availableTools.some(tool => tool.function.name === tc.function?.name)) {
+        throw new Error('当前执行位置不支持此工具，已停止，未回退到本机执行');
+      }
+      if (signal?.aborted) throw new Error('生成已被用户中止');
+      const { output, step } = await executeOpenAICompatTool(tc, {
+        safeCwd,
+        threadId,
+        targetHost,
+        stepIndex: toolSteps.length + 1,
+        onStatus,
+        onToolStep,
+      });
+      toolSteps.push(step);
+      messages.push({
+        role: 'tool',
+        tool_call_id: tc.id,
+        name: tc.function.name,
+        content: output,
+      });
+    }
+  }
+
+  if (!hasRealUsage) {
+    totalUsage.input_tokens = Math.ceil(prompt.length / 3);
+    totalUsage.output_tokens = Math.ceil(fullText.length / 3);
+    totalUsage.thinking_tokens = Math.ceil(fullThinking.length / 3);
+    totalUsage.total_tokens = totalUsage.input_tokens + totalUsage.output_tokens;
+  }
+
+  return {
+    text: fullText.trim(),
+    thinking: fullThinking.trim(),
+    externalSessionId: '',
+    usage: totalUsage,
+    toolSteps,
+    provider: 'openai_compat',
+    model: chosenLabel,
   };
 }
 
@@ -1491,11 +2242,17 @@ async function runSimulator({ threadKind, userText, threadTitle, systemPrompt = 
     const hasAmbiguitySignal = systemPrompt.includes('⚠️ AMBIGUITY_DETECTED:');
     const confirmedDirect = systemPrompt.includes('✅ 用户已明确确认：请**直接在主对话回复/分析**');
     const confirmedNewSub = systemPrompt.includes('✅ 用户已明确确认：请**新建独立子对话**');
+    const orchestrationDisabled = systemPrompt.includes('=== 编排模式：已关闭（单对话直答模式）===');
     const isRobotics = /机械臂|机器人|urdf|运动学|kinematics|robotic/i.test(clean);
     const customDomainMatch = clean.match(/(?:新增|新建|启动|开始|做一个|开发一个)一个?([\u4e00-\u9fffA-Za-z0-9]{2,10})(?:的?开发|项目|系统|平台|任务)/);
     const wantsMulti = /拆分|并行|同时|调研|开发|设计|方案|架构|实现|规划|任务|帮我/i.test(clean);
 
-    if (hasAmbiguitySignal) {
+    if (orchestrationDisabled && !confirmedNewSub) {
+      out = [
+        `<prism_brief>当前为单对话直答模式，已在主对话直接回复，未派发子代理。</prism_brief>`,
+        `当前 **编排模式已关闭（单对话直答）**，我已直接在主对话为你处理「${clean.slice(0, 64)}」：\n\n- 保持全部上下文留在永续主对话内，不额外拆分子代理；\n- 如需自动并行拆分并由主控按任务难度调配子代理模型，可随时在输入框左下角开启 **编排模式**。`,
+      ].join('\n');
+    } else if (hasAmbiguitySignal) {
       // Parse candidate sub-threads surfaced by Corda's single-thread ambiguity detector
       const candSection = systemPrompt.split('=== Task Routing Candidates & Ambiguity Signal')[1] || '';
       const candMatches = [...candSection.matchAll(/^\d+\.\s+\[(sub_[a-z0-9_]+)\]\s+\(分类:([^/]+)\/([^|\s]+)\s+\|[^)]+\)\s+([^—\n]+)(?:\s+—\s+([^\n]+))?/gim)];
@@ -1579,6 +2336,7 @@ async function runSimulator({ threadKind, userText, threadTitle, systemPrompt = 
           category: 'robotic-arm',
           category_name: '机械臂',
           priority: 'P0',
+          difficulty: 'medium',
           tags: ['机械臂', 'URDF', '连杆拓扑'],
           provider: 'simulator',
           model: 'prism-sim-orchestrator',
@@ -1590,6 +2348,7 @@ async function runSimulator({ threadKind, userText, threadTitle, systemPrompt = 
           category: 'robotic-arm',
           category_name: '机械臂',
           priority: 'P0',
+          difficulty: 'complex',
           tags: ['机械臂', '运动学', 'FK', 'IK'],
           provider: 'simulator',
           model: 'prism-sim-orchestrator',
@@ -1601,6 +2360,7 @@ async function runSimulator({ threadKind, userText, threadTitle, systemPrompt = 
           category: 'robotic-arm',
           category_name: '机械臂',
           priority: 'P1',
+          difficulty: 'simple',
           tags: ['机械臂', '可视化', '3D仿真'],
           provider: 'simulator',
           model: 'prism-sim-orchestrator',
@@ -1665,6 +2425,7 @@ async function runSimulator({ threadKind, userText, threadTitle, systemPrompt = 
           goal: `围绕「${clean}」完成技术调研与结构设计`,
           category: 'research',
           priority: 'P1',
+          difficulty: 'medium',
           provider: 'simulator',
           model: 'prism-sim-orchestrator',
           prompt: `请围绕用户目标「${clean}」梳理核心方案要点、关键权衡与风险，并沉淀一条 architecture 共享记忆。`,
@@ -1674,6 +2435,7 @@ async function runSimulator({ threadKind, userText, threadTitle, systemPrompt = 
           goal: `围绕「${clean}」产出落地步骤与验证清单`,
           category: 'engineering',
           priority: 'P0',
+          difficulty: 'complex',
           provider: 'simulator',
           model: 'prism-sim-orchestrator',
           prompt: `请围绕用户目标「${clean}」给出可执行实施步骤与验收标准，完成后折叠总结汇报主对话。`,
@@ -1927,6 +2689,8 @@ async function invokeSingleProvider({
   prompt,
   systemPrompt,
   threadId,
+  targetHost,
+  orchestrationEnabled,
   threadKind,
   threadTitle,
   userText,
@@ -1986,9 +2750,18 @@ async function invokeSingleProvider({
     return runOpenAICompat({
       prompt,
       systemPrompt,
+      userText,
       model,
+      effort,
+      cwd,
+      threadId,
+      targetHost,
+      orchestrationEnabled,
+      threadKind,
       onDelta,
       onThinking,
+      onStatus,
+      onToolStep,
       signal,
     });
   }
@@ -2012,7 +2785,11 @@ export async function invokeProvider(opts) {
     const hostInfo = listComputeHosts().find((h) => h.id === opts.targetHost || h.ssh_alias === opts.targetHost);
     const sshTarget = hostInfo?.ssh_alias || hostInfo?.hostname || opts.targetHost;
     const remoteDir = hostInfo?.remote_workdir || '~';
-    effectiveSystemPrompt += `\n\n[Corda 2.0 远端算力路由]\n本子对话已绑定远端计算节点：**${hostInfo?.name || opts.targetHost}** (SSH 目标: \`${sshTarget}\`, 默认远端目录: \`${remoteDir}\`)。需要执行重计算/训练/远端查询时，请通过非交互 SSH (\`ssh -o BatchMode=yes ${sshTarget} ...\`) 在该节点执行，并将最终图表/报告摘要回传本机。`;
+    if (opts.provider === 'openai_compat') {
+      effectiveSystemPrompt += `\n\n[Corda 远端算力路由]\n文件操作也请使用远端命令。当前不提供本机文件读写工具。本子对话已绑定远端计算节点：**${hostInfo?.name || opts.targetHost}** (目标主机: \`${sshTarget}\`, 默认远端目录: \`${remoteDir}\`)。你的 \`run_command\` 工具已直接路由到该远端节点执行，请直接传入远端 Shell 命令，无需在命令外再包裹 \`ssh\`。`;
+    } else {
+      effectiveSystemPrompt += `\n\n[Corda 远端算力路由]\n本子对话已绑定远端计算节点：**${hostInfo?.name || opts.targetHost}** (SSH 目标: \`${sshTarget}\`, 默认远端目录: \`${remoteDir}\`)。需要执行重计算/训练/远端查询时，请通过非交互 SSH (\`ssh -o BatchMode=yes ${sshTarget} ...\`) 在该节点执行，并将最终图表/报告摘要回传本机。`;
+    }
   }
 
   try {
@@ -2020,7 +2797,8 @@ export async function invokeProvider(opts) {
   } catch (err) {
     const msg = String(err?.message || '');
     const allowFailover = settings.providers?.autoFailoverOnQuota !== false;
-    if (!allowFailover || opts.provider === 'simulator' || opts.signal?.aborted || !RATE_LIMIT_RE.test(msg)) {
+    if (!allowFailover || opts.externalSessionId || err?.code === 'AGY_IDLE_TIMEOUT' ||
+        opts.provider === 'simulator' || opts.signal?.aborted || !RATE_LIMIT_RE.test(msg)) {
       throw err;
     }
 

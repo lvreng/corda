@@ -1,3 +1,4 @@
+import { release } from '../version';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
@@ -42,6 +43,7 @@ import {
   setRemoteDeviceToken,
   type ApiError,
 } from '../api';
+import { ModelEffort, modelChoices, modelFamily } from '../components/ModelEffort';
 import { ClarificationCard } from '../components/ClarificationCard';
 import { CordaLogoMark } from '../components/CordaLogo';
 import { DeliverableMediaGallery } from '../components/DeliverableMediaGallery';
@@ -78,7 +80,9 @@ import type {
 import './mobile.css';
 
 type MobileTab = 'command' | 'tasks' | 'outputs' | 'device';
-type TaskFilter = 'all' | 'active' | 'done';
+const ExecutionTimeline = React.lazy(() => import('../components/ExecutionTimeline'));
+
+type TaskFilter = 'all' | 'active' | 'done' | 'history';
 
 interface LiveStreamItem {
   runId: string;
@@ -196,6 +200,8 @@ export const MobileApp: React.FC = () => {
     if (h === 'tasks' || h === 'outputs' || h === 'device') return h;
     return 'command';
   });
+  const [workflow, setWorkflow] = useState<string>();
+  const [showAllDecisions, setShowAllDecisions] = useState(false);
   const [taskFilter, setTaskFilter] = useState<TaskFilter>('all');
 
   const [connected, setConnected] = useState(false);
@@ -224,7 +230,8 @@ export const MobileApp: React.FC = () => {
   // Main composer & provider picker
   const [composer, setComposer] = useState('');
   const [sending, setSending] = useState(false);
-  const [selectedProvider, setSelectedProvider] = useState('antigravity');
+  const [selectedProvider, setSelectedProvider] = useState('');
+  const [refreshingModels, setRefreshingModels] = useState(false);
   const [selectedModel, setSelectedModel] = useState('');
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
 
@@ -729,6 +736,10 @@ export const MobileApp: React.FC = () => {
         return;
       }
 
+      if (eventName === 'execution_changed') {
+        window.dispatchEvent(new Event('corda:execution'));
+        return;
+      }
       if (eventName === 'needs_you_changed' || eventName === 'pty_status' || eventName === 'clarification_requested' || eventName === 'clarification_resolved') {
         api.getNeedsYou().then(setNeedsYou).catch(() => {});
         return;
@@ -780,6 +791,7 @@ export const MobileApp: React.FC = () => {
         'thread_deleted',
         'thread_folded',
         'deliverable_ready',
+        'execution_changed',
         'needs_you_changed',
         'pty_status',
         'clarification_requested',
@@ -1436,6 +1448,9 @@ export const MobileApp: React.FC = () => {
                     role="region"
                     aria-label="待你拍板优先收件箱"
                     style={{
+                      maxHeight: '36dvh',
+                      overflowY: 'auto',
+                      flexShrink: 0,
                       margin: '8px 12px 0',
                       padding: '9px 11px',
                       borderRadius: 12,
@@ -1451,9 +1466,14 @@ export const MobileApp: React.FC = () => {
                         <BellRing size={13} />
                         待你拍板 ({needsYou.total})
                       </span>
-                      <span style={{ fontSize: 10.5, opacity: 0.8 }}>Corda 2.0</span>
+                      <span style={{ fontSize: 10.5, opacity: 0.8 }}>Corda {release}</span>
                     </div>
-                    {needsYou.items.slice(0, 3).map((item) => (
+                    {needsYou.total > 3 && (
+                      <button className="cm-mini-ghost" onClick={() => setShowAllDecisions(v => !v)}>
+                        {showAllDecisions ? '收起' : '查看全部待办'}
+                      </button>
+                    )}
+                    {needsYou.items.slice(0, showAllDecisions ? undefined : 3).map((item) => (
                       <div
                         key={item.id}
                         style={{
@@ -1480,15 +1500,35 @@ export const MobileApp: React.FC = () => {
                           style={{ flexShrink: 0, borderColor: 'rgba(245,158,11,0.5)', color: '#f59e0b' }}
                           onClick={async () => {
                             try {
-                              if (item.kind === 'worktree_merge' && item.thread_id) {
-                                await api.mergeWorktree(item.thread_id, true);
-                                showToast('已一键合并 Worktree 分支');
+                              if (item.kind === 'task_review' && item.workflow_id) {
+                                setSelectedSubId(null);
+                                setWorkflow(item.workflow_id);
+                                setTaskFilter('history');
+                                setTab('tasks');
+                              } else if (item.kind === 'worktree_merge' && item.thread_id) {
+                                if (!window.confirm(`${item.title}\n${item.subtitle}\n确认合并此工作树？`)) return;
+                                const result = await api.mergeWorktree(item.thread_id, true);
+                                showToast(result.warning || '已合并 Worktree 分支');
                               } else if (item.kind === 'skill_draft' && item.draft_id) {
                                 await api.approveSkillDraft(item.draft_id);
                                 showToast('已批准收录新技能');
                               } else if (item.kind === 'pty_input' && item.pty_id) {
-                                await api.writePtyInput(item.pty_id, 'y\n');
-                                showToast('已向 PTY 终端确认 y');
+                                if (!session?.allow_terminal) {
+                                  showToast('请在电脑端打开终端处理此提示');
+                                  return;
+                                }
+                                const { session: terminal } = await api.getPtySession(item.pty_id);
+                                if (terminal.status !== 'needs_input' || terminal.updated_at !== item.created_at) {
+                                  showToast('终端提示已变化，请刷新后核对');
+                                } else if (/password|passphrase|密码|口令/i.test(terminal.last_prompt_line)) {
+                                  showToast('请在电脑端终端输入凭据');
+                                } else {
+                                  const answer = window.prompt(`${terminal.title}\n${terminal.last_prompt_line}\n回复将发送到终端，留空表示回车。`);
+                                  if (answer !== null) {
+                                    await api.writePtyInput(item.pty_id, answer + '\n', terminal.updated_at);
+                                    showToast('已发送终端回复');
+                                  }
+                                }
                               } else if (item.kind === 'review_annotations' && item.thread_id) {
                                 await api.dispatchAnnotations({ thread_id: item.thread_id });
                                 showToast('已打包批注发回返工');
@@ -1506,7 +1546,7 @@ export const MobileApp: React.FC = () => {
                             : item.kind === 'skill_draft'
                               ? '批准'
                               : item.kind === 'pty_input'
-                                ? '发 y'
+                                ? '核对提示'
                                 : item.kind === 'review_annotations'
                                   ? '发回'
                                   : '查看'}
@@ -1676,7 +1716,7 @@ export const MobileApp: React.FC = () => {
                             : selectedProvider === 'openai_compat'
                               ? 'API'
                               : selectedProvider}
-                        {selectedModel ? ` · ${selectedModel}` : ''}
+                        {selectedModel ? ` · ${modelFamily(selectedModel)}` : ''}
                       </span>
                     </button>
                     {mainMessages.length > 0 && (
@@ -1745,6 +1785,7 @@ export const MobileApp: React.FC = () => {
                   {(
                     [
                       ['all', `全部 (${subThreads.length})`],
+                      ['history', '执行记录'],
                       ['active', `进行中 (${subThreads.filter((t) => ['running', 'queued', 'waiting_user'].includes(t.status)).length})`],
                       ['done', `已完成 (${subThreads.filter((t) => t.status === 'done').length})`],
                     ] as Array<[TaskFilter, string]>
@@ -1755,22 +1796,32 @@ export const MobileApp: React.FC = () => {
                       role="tab"
                       aria-selected={taskFilter === id}
                       className={`cm-filter-pill ${taskFilter === id ? 'is-active' : ''}`}
-                      onClick={() => setTaskFilter(id)}
+                      onClick={() => { setWorkflow(undefined); setTaskFilter(id); }}
                     >
                       {label}
                     </button>
                   ))}
-                  <button
-                    type="button"
-                    className="cm-icon-btn is-sm"
-                    onClick={() => loadWorkspace()}
-                    aria-label="刷新任务列表"
-                  >
-                    <RefreshCw size={15} />
-                  </button>
+                  {taskFilter !== 'history' && (
+                    <button
+                      type="button"
+                      className="cm-icon-btn is-sm"
+                      onClick={() => loadWorkspace()}
+                      aria-label="刷新任务列表"
+                    >
+                      <RefreshCw size={15} />
+                    </button>
+                  )}
                 </div>
 
-                {filteredSubThreads.length === 0 ? (
+                {taskFilter === 'history' ? (
+                  <React.Suspense fallback={<p>正在加载执行记录…</p>}>
+                    <ExecutionTimeline key={workflow || 'all'} initialWorkflow={workflow}
+                      onOpen={id => {
+                        setSelectedSubId(id === 'main' ? null : id);
+                        setTab(id === 'main' ? 'command' : 'tasks');
+                      }} onNotify={showToast} />
+                  </React.Suspense>
+                ) : filteredSubThreads.length === 0 ? (
                   <div className="cm-empty-card">
                     <Layers size={24} />
                     <p>当前筛选下暂无子对话任务，可在「主控」直接下达任务自动拆分。</p>
@@ -2171,14 +2222,33 @@ export const MobileApp: React.FC = () => {
             </button>
           </div>
           <div className="cm-dialog-body">
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+              <button type="button" className="prism-btn" disabled={refreshingModels} onClick={async () => {
+                setRefreshingModels(true);
+                try {
+                  setProviders(await api.refreshProviders());
+                } catch (err) {
+                  showToast(`刷新失败 ${(err as Error).message}`);
+                } finally {
+                  setRefreshingModels(false);
+                }
+              }}><RefreshCw size={14} />{refreshingModels ? '正在刷新…' : '刷新模型'}</button>
+              <button type="button" className="prism-btn" onClick={() => setModelSheetOpen(false)}>完成</button>
+            </div>
             {availableProviders.map((prov) => (
               <div key={prov.id} className="cm-prov-group">
                 <div className="cm-prov-head">
                   <strong>{prov.name}</strong>
-                  <span>{prov.authenticated ? '已就绪' : '演示'}</span>
+                  <span>{prov.catalog_source === 'cache' ? '上次目录' : prov.catalog_source === 'builtin'
+                    ? '内置目录' : prov.authenticated ? '已就绪' : '演示'}</span>
                 </div>
+                {selectedProvider === prov.id && (
+                  <ModelEffort provider={prov} model={selectedModel} mode={themeMode} onChange={setSelectedModel}
+                    title="主对话推理强度" />
+                )}
                 <div className="cm-model-list">
-                  {(prov.models.length > 0 ? prov.models.slice(0, 6) : [prov.default_model]).map((m) => {
+                  {modelChoices(prov.models.length ? prov : { ...prov, models: [prov.default_model] },
+                    selectedProvider === prov.id ? selectedModel : '').map(({ model: m, label, count }) => {
                     const active = selectedProvider === prov.id && selectedModel === m;
                     return (
                       <button
@@ -2188,10 +2258,10 @@ export const MobileApp: React.FC = () => {
                         onClick={() => {
                           setSelectedProvider(prov.id);
                           setSelectedModel(m);
-                          setModelSheetOpen(false);
+                          if (count === 1) setModelSheetOpen(false);
                         }}
                       >
-                        <span>{m}</span>
+                        <span>{label}</span>
                         {active && <Check size={15} />}
                       </button>
                     );

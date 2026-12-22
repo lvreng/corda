@@ -36,6 +36,7 @@ import {
   triggerStageGlide,
 } from '../motion/springEngine';
 import type {
+  AppSettings,
   CategoryItem,
   ContextMetrics,
   DeliverableMediaItem,
@@ -53,6 +54,7 @@ import { DeliverableMediaGallery } from './DeliverableMediaGallery';
 import { LivingContextVial } from './LivingContextVial';
 import { MarkdownView } from './MarkdownView';
 import { ModelCascadePicker } from './ModelCascadePicker';
+import { OrchestrationCascadePicker, type OrchestrationPatch } from './OrchestrationCascadePicker';
 import { PrismCascadeMenu, type CascadeMenuItem } from './PrismCascadeMenu';
 import {
   AnimArrowUpLaunchIcon,
@@ -79,13 +81,27 @@ interface ChatStageProps {
   queuedItems?: QueuedTurnItem[];
   nonBlockingMain?: boolean;
   maxMainConcurrency?: number;
+  orchestration?: AppSettings['orchestration'];
+  defaultSubProvider?: string;
+  defaultSubModel?: string;
+  onUpdateOrchestration?: (patch: OrchestrationPatch) => void;
   isRunning: boolean;
   mode: 'light' | 'dark';
   accent: string;
   prismRimEnabled: boolean;
   onSendMessage: (
     content: string,
-    opts: { provider: string; model: string; auto_fold: boolean; queue_mode?: 'parallel' | 'queue' }
+    opts: {
+      provider: string;
+      model: string;
+      orchestration_enabled?: boolean;
+      sub_model_mode?: 'auto_difficulty' | 'fixed';
+      sub_provider?: string;
+      sub_model?: string;
+      difficulty_preset?: 'balanced' | 'speed' | 'quality' | 'hybrid';
+      auto_fold: boolean;
+      queue_mode?: 'parallel' | 'queue';
+    }
   ) => void;
   onStop: (runId?: string) => void;
   onCancelQueueItem?: (queueId: string) => void;
@@ -151,6 +167,10 @@ export const ChatStage: React.FC<ChatStageProps> = ({
   queuedItems = [],
   nonBlockingMain = true,
   maxMainConcurrency = 4,
+  orchestration,
+  defaultSubProvider,
+  defaultSubModel,
+  onUpdateOrchestration,
   isRunning,
   mode,
   accent,
@@ -383,6 +403,15 @@ export const ChatStage: React.FC<ChatStageProps> = ({
     onSendMessage(text, {
       provider: thread.provider,
       model: runnableModel,
+      ...(thread.kind === 'main'
+        ? {
+            orchestration_enabled: orchestration?.enabled !== false,
+            sub_model_mode: orchestration?.subAgentModelMode === 'fixed' ? 'fixed' : 'auto_difficulty',
+            sub_provider: orchestration?.subAgentProvider || defaultSubProvider || undefined,
+            sub_model: orchestration?.subAgentModel || defaultSubModel || undefined,
+            difficulty_preset: orchestration?.difficultyPreset || 'balanced',
+          }
+        : {}),
       auto_fold: autoFold,
       queue_mode: effectiveSendMode,
     });
@@ -1307,13 +1336,40 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                               display: 'flex',
                               alignItems: 'center',
                               justifyContent: 'space-between',
+                              gap: 6,
+                              flexWrap: 'wrap',
                               fontSize: 11,
                               color: 'var(--primary)',
                               fontWeight: 550,
                               marginTop: 2,
                             }}
                           >
-                            <span>{live?.model || act.model}</span>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {live?.model || act.model}
+                              </span>
+                              {act.routing_mode === 'fixed' ? (
+                                <span
+                                  className="dispatch-routing-chip is-fixed"
+                                  title={act.routing_reason || '固定指定子代理模型'}
+                                >
+                                  指定模型
+                                </span>
+                              ) : act.difficulty ? (
+                                <span
+                                  className={`dispatch-routing-chip is-${act.difficulty}`}
+                                  title={act.routing_reason || '主对话按任务难度自动分配模型'}
+                                >
+                                  ✨ 自动·
+                                  {act.difficulty_label ||
+                                    (act.difficulty === 'simple'
+                                      ? '简单'
+                                      : act.difficulty === 'complex'
+                                        ? '复杂'
+                                        : '中等')}
+                                </span>
+                              ) : null}
+                            </span>
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                               直接进入子对话 <ArrowRight size={12} />
                             </span>
@@ -1516,14 +1572,29 @@ export const ChatStage: React.FC<ChatStageProps> = ({
           />
           <div className="composer-bar">
             <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-              {/* 1:1 3-Level Model & Reasoning Cascading Menu + Physics Effort Slider */}
-              <ModelCascadePicker
-                providers={providerList}
-                providerId={thread.provider}
-                model={thread.model}
-                mode={mode}
-                onChange={handleModelChange}
-              />
+              {thread.kind === 'main' && onUpdateOrchestration ? (
+                /* Silky 2-Level Orchestration Mode + Main & Sub-Agent Model Cascade Selector */
+                <OrchestrationCascadePicker
+                  providers={providerList}
+                  mainProviderId={thread.provider}
+                  mainModel={thread.model}
+                  orchestration={orchestration}
+                  defaultSubProvider={defaultSubProvider}
+                  defaultSubModel={defaultSubModel}
+                  mode={mode}
+                  onChangeMainModel={handleModelChange}
+                  onUpdateOrchestration={onUpdateOrchestration}
+                />
+              ) : (
+                /* Sub-thread direct 3-Level Model & Reasoning Selector */
+                <ModelCascadePicker
+                  providers={providerList}
+                  providerId={thread.provider}
+                  model={thread.model}
+                  mode={mode}
+                  onChange={handleModelChange}
+                />
+              )}
 
               {/* Native Codex + Antigravity Skills Mount Cascade Button */}
               <button

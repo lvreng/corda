@@ -151,38 +151,38 @@ export const HeroGallery: React.FC<HeroGalleryProps> = ({ lang, onOpenSpecDialog
         <div className="hero-copy">
           <h1 className="hero-wordmark">
             <span className="hero-logo-ink">Corda</span>
-            <span className="badge-gold">2.0</span>
+            <span className="badge-gold">2.1</span>
           </h1>
 
           <p className="hero-tagline">
             {lang === 'zh'
-              ? '永续单对话多智能体桌面工作台 · 0-GPU 解耦后台引擎。'
-              : 'The Perpetual Single-Thread Multi-Agent Workbench · Headless cordad.'}
+              ? '在同一条时间线上跟踪多个智能体，从上次停下的阶段继续。'
+              : 'Track every agent on one timeline and pick up where a task left off.'}
           </p>
 
           <p className="hero-bullets">
             {lang === 'zh' ? (
               <>
-                <span>cordad 零 GPU 常驻守护</span>
+                <span>桌面与手机同步查看</span>
                 <span className="b-dot" aria-hidden="true">·</span>
-                <span>AGY / Codex / Claude Code 容灾</span>
+                <span>按版本交接成果</span>
                 <span className="b-dot" aria-hidden="true">·</span>
-                <span>Letta + LCM 无损金字塔</span>
+                <span>独立 Git 工作树</span>
                 <span className="b-dot" aria-hidden="true">·</span>
                 <span>
-                  交互式 PTY & <strong>Design Mode</strong>
+                  模型选择与<strong>推理滑条</strong>
                 </span>
               </>
             ) : (
               <>
-                <span>Headless cordad (0 GPU idle)</span>
+                <span>Desktop and mobile</span>
                 <span className="b-dot" aria-hidden="true">·</span>
-                <span>AGY / Codex / Claude Code failover</span>
+                <span>Versioned handoffs</span>
                 <span className="b-dot" aria-hidden="true">·</span>
-                <span>Lossless SQLite DAG memory</span>
+                <span>Isolated Git worktrees</span>
                 <span className="b-dot" aria-hidden="true">·</span>
                 <span>
-                  POSIX PTY & <strong>Design Mode</strong>
+                  Model picker and <strong>effort slider</strong>
                 </span>
               </>
             )}

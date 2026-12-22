@@ -1,3 +1,4 @@
+import { appVersion } from '../version';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
@@ -14,7 +15,6 @@ import {
   Server,
   ShieldAlert,
   Sparkles,
-  Terminal,
   Trash2,
   X,
 } from 'lucide-react';
@@ -32,7 +32,9 @@ import type {
   WorktreeCleanupPreview,
 } from '../types';
 
-export type V2ControlTab = 'needs_you' | 'automations' | 'hosts' | 'extensions' | 'daemon';
+const ExecutionTimeline = React.lazy(() => import('./ExecutionTimeline'));
+
+export type V2ControlTab = 'needs_you' | 'executions' | 'automations' | 'hosts' | 'extensions' | 'daemon';
 
 interface CordaV2ControlModalProps {
   open: boolean;
@@ -122,6 +124,7 @@ export const CordaV2ControlModal: React.FC<CordaV2ControlModalProps> = ({
 }) => {
   const dlgRef = useRef<HTMLDialogElement>(null);
   const [tab, setTab] = useState<V2ControlTab>(initialTab);
+  const [workflow, setWorkflow] = useState<string>();
   const [busyId, setBusyId] = useState<string | null>(null);
 
   // Automations state
@@ -147,6 +150,7 @@ export const CordaV2ControlModal: React.FC<CordaV2ControlModalProps> = ({
   const [daemonInfo, setDaemonInfo] = useState<DaemonStatusInfo | null>(daemon);
 
   useEffect(() => {
+    setWorkflow(undefined);
     setTab(initialTab);
   }, [initialTab, open]);
 
@@ -198,7 +202,10 @@ export const CordaV2ControlModal: React.FC<CordaV2ControlModalProps> = ({
   const handleNeedsYouAction = async (item: NeedsYouItem) => {
     setBusyId(item.id);
     try {
-      if (item.kind === 'clarification' && item.thread_id) {
+      if (item.kind === 'task_review' && item.workflow_id) {
+        setWorkflow(item.workflow_id);
+        setTab('executions');
+      } else if ((item.kind === 'clarification' || item.kind === 'task_review') && item.thread_id) {
         onSelectThread(item.thread_id);
         onClose();
       } else if (item.kind === 'pty_input' && item.pty_id) {
@@ -306,9 +313,9 @@ export const CordaV2ControlModal: React.FC<CordaV2ControlModalProps> = ({
       <div className="dialog-head">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <Sparkles size={16} color="var(--primary)" />
-          <h1 id="corda-v2-hub-title">Corda 2.0 指挥中枢</h1>
+          <h1 id="corda-v2-hub-title">Corda 指挥中枢</h1>
           <span className="mini-chip mono" style={{ fontSize: 10 }}>
-            v2.0.0
+            v{appVersion}
           </span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -339,6 +346,7 @@ export const CordaV2ControlModal: React.FC<CordaV2ControlModalProps> = ({
         {(
           [
             { id: 'needs_you', label: `待你拍板${nyCount > 0 ? ` (${nyCount})` : ''}`, icon: <BellRing size={13} /> },
+            { id: 'executions', label: '执行时间线', icon: <Activity size={13} /> },
             { id: 'automations', label: `定时自动化 (${automations.length})`, icon: <Clock size={13} /> },
             { id: 'hosts', label: `算力主机 (${hosts.length})`, icon: <Server size={13} /> },
             { id: 'extensions', label: '扩展与遥测 HUD', icon: <Layers size={13} /> },
@@ -350,7 +358,7 @@ export const CordaV2ControlModal: React.FC<CordaV2ControlModalProps> = ({
             type="button"
             className={`prism-btn ${tab === item.id ? 'is-primary' : ''}`}
             style={{ height: 30, fontSize: 12, padding: '0 11px' }}
-            onClick={() => setTab(item.id)}
+            onClick={() => { setWorkflow(undefined); setTab(item.id); }}
           >
             {item.icon}
             {item.label}
@@ -359,6 +367,12 @@ export const CordaV2ControlModal: React.FC<CordaV2ControlModalProps> = ({
       </div>
 
       <div className="dialog-body prism-scroll" style={{ minHeight: 380, maxHeight: '70vh' }}>
+        {open && tab === 'executions' && (
+          <React.Suspense fallback={<p>正在加载执行记录…</p>}>
+            <ExecutionTimeline key={workflow || 'all'} initialWorkflow={workflow}
+              onOpen={id => { onSelectThread(id); onClose(); }} onNotify={onNotify} />
+          </React.Suspense>
+        )}
         {/* TAB 1: Unified Needs-You Approval Inbox */}
         {tab === 'needs_you' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -416,7 +430,7 @@ export const CordaV2ControlModal: React.FC<CordaV2ControlModalProps> = ({
                                 : 'var(--prism-emerald)',
                         }}
                       >
-                        {item.kind === 'clarification'
+                        {item.kind === 'task_review' ? '任务复核' : item.kind === 'clarification'
                           ? '待确认目标'
                           : item.kind === 'pty_input'
                             ? 'PTY 等待输入'
@@ -431,20 +445,6 @@ export const CordaV2ControlModal: React.FC<CordaV2ControlModalProps> = ({
                     <div style={{ fontSize: 11.5, color: 'var(--fg-muted)' }}>{item.subtitle}</div>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    {item.kind === 'pty_input' && item.pty_id && (
-                      <button
-                        type="button"
-                        className="prism-btn"
-                        style={{ height: 28, fontSize: 11.5 }}
-                        onClick={async () => {
-                          await api.writePtyInput(item.pty_id!, 'y\n');
-                          onNotify('已向 PTY 发送 y 并确认');
-                          await onRefreshAll();
-                        }}
-                      >
-                        <Terminal size={12} /> 快捷发送 y
-                      </button>
-                    )}
                     <button
                       type="button"
                       className="prism-btn is-primary"
@@ -454,6 +454,7 @@ export const CordaV2ControlModal: React.FC<CordaV2ControlModalProps> = ({
                     >
                       {busyId === item.id
                         ? '处理中…'
+                        : item.kind === 'task_review' ? (item.workflow_id ? '核对执行' : '查看对话')
                         : item.kind === 'clarification'
                           ? '前往确认'
                           : item.kind === 'pty_input'

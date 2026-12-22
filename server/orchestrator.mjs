@@ -9,8 +9,16 @@
  */
 
 import crypto from 'node:crypto';
+import { createStreamBuffer } from './stream-buffer.mjs';
+import { resumeInstruction } from './agy-progress.mjs';
+import { agyModelName, agyEffort } from './agy-models.mjs';
+import { orderDispatches } from './task-plan.mjs';
+import {
+  beginAttempt, completedSource, finishAttempt, getRetry, interruptPending, lastTask,
+  planTask, recoverAttempts, settlePending,
+} from './execution-engine.mjs';
 import { getDb, getSettings } from './db.mjs';
-import { broadcastEvent, recordCollabEvent } from './events.mjs';
+import { atomicWrite, broadcastEvent, recordCollabEvent, safeJson } from './events.mjs';
 import {
   appendMessage,
   assembleWorkingContext,
@@ -35,18 +43,20 @@ import {
   upsertCategory,
   upsertMemory,
 } from './memory-engine.mjs';
-import { invokeProvider } from './providers.mjs';
+import { getProvidersStatus, invokeProvider } from './providers.mjs';
 import { discoverDeliverableMedia, isRawToolEchoText } from './media-utils.mjs';
 import { runLifecycleHooks, runPreDeliverGate } from './hooks-engine.mjs';
 import {
   createWorktreeCheckpointCommit,
   detectGitRepoRoot,
   ensureWorktreeForThread,
+  readBaseCommit,
+  verifyWorktree,
   getWorktreeDiff,
 } from './worktree-engine.mjs';
 import { backfillMemoryVectors } from './vector-engine.mjs';
 import { distillRecurringSkills, getSkillDetail, selectSkillsForTurn } from './skills-engine.mjs';
-import { redactSecrets } from './tokenizer.mjs';
+import { estimateTokens, redactSecrets } from './tokenizer.mjs';
 import {
   getLatestTraceForThread,
   listRegisteredDeliverables,
@@ -80,6 +90,12 @@ export function hasActiveRunsForThread(threadId) {
   return false;
 }
 
+export function threadHasPendingWork(threadId) {
+  if (hasActiveRunsForThread(threadId) || pendingQueues.get(threadId)?.length) return true;
+  const thread = getThread(threadId);
+  return thread?.status === 'queued' && Boolean(thread.handoff_payload?.pending_prompt);
+}
+
 export function getActiveRunIds() {
   const seen = new Set();
   for (const run of activeRuns.values()) {
@@ -109,6 +125,10 @@ export function getActiveRunsSnapshot() {
     });
   }
   return out.sort((a, b) => a.started_at - b.started_at);
+}
+
+export function sendStreamSnapshots(res) {
+  for (const run of activeRuns.values()) run.stream?.snapshot(res);
 }
 
 export function getPendingQueuesSnapshot() {
@@ -165,7 +185,7 @@ function drainPendingQueue(threadId) {
       break;
     }
 
-    queue.shift();
+    const entries = [head];
     const coalescedResolvers = [{ resolve: head.resolve, reject: head.reject }];
     let mergedUserText = head.userText;
     let mergedOptions = { ...(head.options || {}) };
@@ -173,8 +193,9 @@ function drainPendingQueue(threadId) {
     // Coalesce multiple consecutive in-flight appended requirements on the same sub-thread into ONE unified pass!
     if (!isMain && mergedOptions.isAppendedRequirement) {
       const extraPrompts = [];
-      while (queue.length > 0 && queue[0]?.options?.isAppendedRequirement) {
-        const extra = queue.shift();
+      while (queue[entries.length]?.options?.isAppendedRequirement) {
+        const extra = queue[entries.length];
+        entries.push(extra);
         extraPrompts.push(extra.userText);
         coalescedResolvers.push({ resolve: extra.resolve, reject: extra.reject });
       }
@@ -186,21 +207,25 @@ function drainPendingQueue(threadId) {
       }
     }
 
-    if (queue.length === 0) pendingQueues.delete(threadId);
-    broadcastQueueUpdate(threadId);
-
     try {
       const started = submitThreadTurn(threadId, mergedUserText, {
+        queuedIds: entries.map(item => item.queueId),
+        mergedTasks: entries.slice(1).map(item => item.options.taskId),
         ...mergedOptions,
         queueMode: 'parallel',
         forceParallel: true,
       });
+      queue.splice(0, entries.length);
+      if (!queue.length) pendingQueues.delete(threadId);
+      broadcastQueueUpdate(threadId);
       started.promise.then(
         (res) => coalescedResolvers.forEach((r) => r.resolve(res)),
         (err) => coalescedResolvers.forEach((r) => r.reject(err))
       );
     } catch (err) {
       coalescedResolvers.forEach((r) => r.reject(err));
+      console.error('[Corda] 排队指令启动失败，保留待重试', err.message);
+      break;
     }
   }
 }
@@ -209,6 +234,10 @@ export function cancelQueuedItem(queueId) {
   for (const [tid, list] of pendingQueues.entries()) {
     const idx = list.findIndex((x) => x.queueId === queueId);
     if (idx >= 0) {
+      atomicWrite(db => {
+        db.prepare('DELETE FROM pending_turns WHERE queue_id=?').run(queueId);
+        settlePending(list[idx].options.taskId);
+      });
       const [removed] = list.splice(idx, 1);
       if (list.length === 0) pendingQueues.delete(tid);
       broadcastQueueUpdate(tid);
@@ -228,14 +257,16 @@ export function promoteQueuedItem(queueId) {
     const idx = list.findIndex((x) => x.queueId === queueId);
     if (idx >= 0) {
       if (tid === 'main') {
-        const [item] = list.splice(idx, 1);
-        if (list.length === 0) pendingQueues.delete(tid);
-        broadcastQueueUpdate(tid);
+        const item = list[idx];
         const started = submitThreadTurn(tid, item.userText, {
+          queuedIds: [item.queueId],
           ...item.options,
           queueMode: 'parallel',
           forceParallel: true,
         });
+        list.splice(idx, 1);
+        if (!list.length) pendingQueues.delete(tid);
+        broadcastQueueUpdate(tid);
         started.promise.then(item.resolve, item.reject);
         return {
           promoted: true,
@@ -246,6 +277,8 @@ export function promoteQueuedItem(queueId) {
         };
       }
       // Sub-thread: move to front of serial queue (never violate workspace serialization)
+      getDb().prepare(`UPDATE pending_turns SET sort_order =
+        (SELECT MIN(sort_order)-1 FROM pending_turns WHERE thread_id=?) WHERE queue_id=?`).run(tid, queueId);
       const [item] = list.splice(idx, 1);
       list.unshift(item);
       broadcastQueueUpdate(tid);
@@ -273,6 +306,7 @@ export function stopThreadRun(threadId, { runId = null, clearQueue = false } = {
       } catch {
         // ignore
       }
+      finishAttempt(runId, 'cancelled');
       activeRuns.delete(runId);
       stoppedCount++;
       const remaining = getActiveRunsForThread(tid).length;
@@ -298,6 +332,7 @@ export function stopThreadRun(threadId, { runId = null, clearQueue = false } = {
     } catch {
       // ignore
     }
+    finishAttempt(run.runId, 'cancelled');
     activeRuns.delete(run.runId);
     stoppedCount++;
     broadcastEvent('stream_end', {
@@ -310,6 +345,10 @@ export function stopThreadRun(threadId, { runId = null, clearQueue = false } = {
 
   if (clearQueue && pendingQueues.has(threadId)) {
     const dropped = pendingQueues.get(threadId) || [];
+    atomicWrite(db => {
+      db.prepare('DELETE FROM pending_turns WHERE thread_id=?').run(threadId);
+      for (const item of dropped) settlePending(item.options.taskId);
+    });
     pendingQueues.delete(threadId);
     for (const item of dropped) {
       try {
@@ -332,7 +371,10 @@ export function stopThreadRun(threadId, { runId = null, clearQueue = false } = {
   // Also recover orphaned DB status ('running' / 'queued') when no live process exists!
   const thread = getThread(threadId);
   if (thread && (thread.status === 'running' || thread.status === 'queued')) {
-    updateThread(threadId, { status: 'idle' });
+    atomicWrite(() => {
+      settlePending(thread.handoff_payload?.task_id);
+      updateThread(threadId, { status: 'idle', ...(thread.handoff_payload?.pending_prompt ? { handoff_payload: {} } : {}) });
+    });
     broadcastEvent('stream_end', { thread_id: threadId, aborted: true, recovered: true, remaining_runs: 0 });
     return true;
   }
@@ -344,12 +386,15 @@ export function stopThreadRun(threadId, { runId = null, clearQueue = false } = {
  */
 export function recoverOrphanedRuns() {
   const db = getDb();
+  recoverAttempts(activeRuns);
   const stuck = db
     .prepare(`SELECT id, kind, title, status FROM threads WHERE status IN ('running', 'queued')`)
     .all();
   const recovered = [];
   for (const row of stuck) {
     if (hasActiveRunsForThread(row.id)) continue;
+    // A waiting DAG stage has a durable prompt of its own, not an orphaned run.
+    if (row.status === 'queued' && getThread(row.id)?.handoff_payload?.pending_prompt) continue;
     updateThread(row.id, { status: 'idle' });
     if (row.status === 'running') {
       appendMessage(row.id, {
@@ -369,7 +414,25 @@ export function recoverOrphanedRuns() {
     broadcastEvent('stream_end', { thread_id: row.id, recovered: true, remaining_runs: 0 });
     recovered.push(row.id);
   }
+  for (const row of db.prepare(`SELECT q.*, t.title, t.kind, t.category FROM pending_turns q
+      JOIN threads t ON q.thread_id=t.id ORDER BY q.thread_id, q.sort_order`).all()) {
+    const list = pendingQueues.get(row.thread_id) || [];
+    if (list.some(item => item.queueId === row.queue_id)) continue;
+    list.push({
+      queueId: row.queue_id, threadId: row.thread_id, threadTitle: row.title, threadKind: row.kind,
+      category: row.category, userText: row.content, promptPreview: makePromptPreview(row.content),
+      queueMode: row.queue_mode, options: JSON.parse(row.options_json), enqueuedAt: row.enqueued_at,
+      resolve() {}, reject(err) { console.error('[Corda] 恢复的排队指令失败', err.message); },
+    });
+    pendingQueues.set(row.thread_id, list);
+  }
   return recovered;
+}
+
+// Do not dispatch work until the daemon has successfully acquired its listener.
+export function resumePendingTurns() {
+  for (const threadId of [...pendingQueues.keys()]) drainPendingQueue(threadId);
+  triggerDependentSubThreads(null);
 }
 
 // ============================================================================
@@ -525,6 +588,15 @@ export function parsePrismActions(rawText) {
 }
 
 function stripActionTagsForStreaming(text) {
+  // Delay ambiguous tag prefixes and unfinished action bodies until the next batch.
+  const open = text.lastIndexOf('<');
+  if (open >= 0 && text.indexOf('>', open) < 0) {
+    const tail = text.slice(open).toLowerCase();
+    if (['<prism_', '</prism_'].some(p => p.startsWith(tail) || tail.startsWith(p))) text = text.slice(0, open);
+  }
+  const start = text.lastIndexOf('<prism_action');
+  if (start >= 0 && text[start - 1] !== '`' && start > text.lastIndexOf('</prism_action>')) text = text.slice(0, start);
+
   // Hide genuine complete or trailing incomplete <prism_action> tags from streaming preview,
   // while NEVER truncating report prose that merely mentions `<prism_action` inside backticks!
   return String(text || '')
@@ -1176,6 +1248,400 @@ export function findHighlyMatchingReusableSubThread(
 }
 
 // ============================================================================
+// Orchestration Mode & Task-Difficulty Automatic Sub-Agent Model Router
+// ============================================================================
+
+const DIFFICULTY_LABELS = {
+  simple: '简单',
+  medium: '中等',
+  complex: '复杂',
+};
+
+const COMPLEX_TASK_RE =
+  /(架构|系统设计|多文件|重构|深度调研|全景|前沿|综述|算法|求解器|运动学|强化学习|并发|排障|调试|根因|安全审计|协议|编译|优化性能|基准评测|architecture|refactor|debug|kinematics|solver|benchmark|distributed|compiler|security|migration|pipeline|worktree)/i;
+const SIMPLE_TASK_RE =
+  /(翻译|格式化|润色|重命名|简单查询|状态检查|摘要|列举|清单|写个小脚本|轻量|速查|文案|配色|图标|可视化预览|translate|format|rename|lint|status|quick|snippet|summary|checklist|typo)/i;
+
+export function normalizeDifficulty(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return null;
+  if (/(?:^|\b)(simple|easy|low|light|trivial|fast)(?:\b|$)|简单|轻量|简易|速查|基础/.test(s)) return 'simple';
+  if (/(?:^|\b)(complex|hard|high|heavy|deep|expert|advanced)(?:\b|$)|复杂|困难|高难|深度|重型|架构/.test(s)) return 'complex';
+  if (/(?:^|\b)(medium|normal|standard|balanced|moderate)(?:\b|$)|中等|标准|常规|均衡/.test(s)) return 'medium';
+  return null;
+}
+
+export function classifyTaskDifficulty({
+  explicitDifficulty = '',
+  title = '',
+  goal = '',
+  prompt = '',
+  category = '',
+  priority = '',
+  isolateWorktree = false,
+} = {}) {
+  const explicit = normalizeDifficulty(explicitDifficulty);
+  if (explicit) return { difficulty: explicit, source: 'explicit' };
+
+  const combined = `${title} ${goal} ${prompt}`.trim();
+  const prio = String(priority || '').toUpperCase();
+  const cat = String(category || '').toLowerCase();
+
+  let score = 0;
+  if (isolateWorktree) score += 2;
+  if (prio === 'P0') score += 2;
+  else if (prio === 'P2') score -= 1;
+  if (cat === 'architecture' || cat === 'robotic-arm') score += 1;
+  if (COMPLEX_TASK_RE.test(combined)) score += 2;
+  if (SIMPLE_TASK_RE.test(combined)) score -= 2;
+  if (combined.length >= 260) score += 1;
+  else if (combined.length > 0 && combined.length <= 65 && prio !== 'P0') score -= 1;
+
+  if (score >= 2) return { difficulty: 'complex', source: 'heuristic' };
+  if (score <= -1) return { difficulty: 'simple', source: 'heuristic' };
+  return { difficulty: 'medium', source: 'heuristic' };
+}
+
+function pickFromCatalog(models, matchers, fallback) {
+  const list = Array.isArray(models) ? models.filter(Boolean) : [];
+  if (list.length === 0) return fallback;
+  for (const m of matchers) {
+    const hit =
+      typeof m === 'string'
+        ? list.find((item) => item.toLowerCase() === m.toLowerCase())
+        : list.find((item) => m.test(item));
+    if (hit) return hit;
+  }
+  return fallback && list.includes(fallback) ? fallback : list[0];
+}
+
+function pickProviderModelForTier(providerObj, tier, preset = 'balanced') {
+  if (!providerObj) return null;
+  const models = Array.isArray(providerObj.models) ? providerObj.models : [];
+  const def = providerObj.default_model || models[0] || '';
+  const pid = providerObj.id;
+
+  if (pid === 'antigravity') {
+    const table = {
+      speed: {
+        simple: ['Gemini Carbon (Low)', 'Gemini Hydrogen (Low)', /\(low\)$/i],
+        medium: ['Gemini Carbon (Low)', 'Gemini Carbon (Medium)', /\(medium\)$/i],
+        complex: ['Gemini Carbon (High)', 'Gemini Neon (Medium)', 'Gemini Neon (High)', /\(high\)$/i],
+      },
+      quality: {
+        simple: ['Gemini Carbon (Medium)', 'Gemini Neon (Low)', /\(medium\)$/i],
+        medium: ['Gemini Neon (High)', 'Claude Sonnet 5.5 (High)', 'Gemini Carbon (High)', /\(high\)$/i],
+        complex: ['Gemini Neon (XHigh)', 'Claude Opus 5.5 (High)', 'Gemini Hydrogen (XHigh)', /\(xhigh\)$/i, /\(high\)$/i],
+      },
+      balanced: {
+        simple: ['Gemini Carbon (Low)', 'Gemini Hydrogen (Low)', 'Claude Sonnet 5.5 (Low)', /\(low\)$/i],
+        medium: ['Gemini Carbon (Medium)', 'Gemini Neon (Medium)', 'Claude Sonnet 5.5 (Medium)', /\(medium\)$/i],
+        complex: ['Gemini Neon (High)', 'Claude Opus 5.5 (High)', 'Gemini Neon (XHigh)', 'Gemini Carbon (High)', /\(high\)$/i],
+      },
+    };
+    const bucket = table[preset] || table.balanced;
+    return {
+      provider: 'antigravity',
+      model: pickFromCatalog(models, (bucket[tier] || bucket.medium).map((m) =>
+        typeof m === 'string' ? agyModelName(m, models) : m), def),
+    };
+  }
+
+  if (pid === 'codex') {
+    const table = {
+      speed: {
+        simple: ['gpt-6.2-sol', 'gpt-6.1-terra', /mini|sol|nano|flash|spark/i],
+        medium: ['gpt-6.2-sol', 'gpt-6.2-astra', /sol|astra/i],
+        complex: ['gpt-6.2-astra', 'gpt-6.3-astra', /astra|pro|o3/i],
+      },
+      quality: {
+        simple: ['gpt-6.2-astra', 'gpt-6.2-sol', /astra|sol/i],
+        medium: ['gpt-6.2-astra', 'gpt-6.3-astra', /astra/i],
+        complex: ['gpt-6.3-astra', 'gpt-6.2-astra', /6\.3|pro|o3|astra/i],
+      },
+      balanced: {
+        simple: ['gpt-6.2-sol', 'gpt-6.1-terra', /mini|sol|flash|spark/i],
+        medium: ['gpt-6.2-astra', 'gpt-6-astra', /6\.2-astra|astra/i],
+        complex: ['gpt-6.3-astra', 'gpt-6.2-astra', /6\.3|pro|o3|astra/i],
+      },
+    };
+    const bucket = table[preset] || table.balanced;
+    return {
+      provider: 'codex',
+      model: pickFromCatalog(models, bucket[tier] || bucket.medium, def),
+    };
+  }
+
+  if (pid === 'claude') {
+    const table = {
+      speed: {
+        simple: ['claude-haiku-4-5', /haiku/i],
+        medium: ['claude-haiku-4-5', 'claude-sonnet-4-6', /sonnet/i],
+        complex: ['claude-sonnet-4-6', 'claude-opus-4-6', /sonnet|opus/i],
+      },
+      quality: {
+        simple: ['claude-sonnet-4-6', /sonnet/i],
+        medium: ['claude-sonnet-4-6', 'claude-opus-4-6', /sonnet|opus/i],
+        complex: ['claude-opus-4-6', /opus/i],
+      },
+      balanced: {
+        simple: ['claude-haiku-4-5', /haiku/i],
+        medium: ['claude-sonnet-4-6', /sonnet/i],
+        complex: ['claude-opus-4-6', /opus/i],
+      },
+    };
+    const bucket = table[preset] || table.balanced;
+    return {
+      provider: 'claude',
+      model: pickFromCatalog(models, bucket[tier] || bucket.medium, def),
+    };
+  }
+
+  if (pid === 'openai_compat') {
+    const table = {
+      speed: {
+        simple: ['Muse Glimmer 1.5 30B (Low)', /\(low\)$/i],
+        medium: ['Muse Glimmer 1.5 30B (Low)', 'Muse Glimmer 1.5 30B (Medium)', /\(medium\)$/i],
+        complex: ['Muse Glimmer 1.5 30B (High)', /\(high\)$/i],
+      },
+      quality: {
+        simple: ['Muse Glimmer 1.5 30B (Medium)', /\(medium\)$/i],
+        medium: ['Muse Glimmer 1.5 30B (High)', /\(high\)$/i],
+        complex: ['Muse Glimmer 1.5 30B (XHigh)', /\(xhigh\)$/i, /\(high\)$/i],
+      },
+      balanced: {
+        simple: ['Muse Glimmer 1.5 30B (Low)', /\(low\)$/i],
+        medium: ['Muse Glimmer 1.5 30B (Medium)', /\(medium\)$/i],
+        complex: ['Muse Glimmer 1.5 30B (High)', 'Muse Glimmer 1.5 30B (XHigh)', /\(high\)$/i, /\(xhigh\)$/i],
+      },
+    };
+    const bucket = table[preset] || table.balanced;
+    return {
+      provider: 'openai_compat',
+      model: pickFromCatalog(models, bucket[tier] || bucket.medium, def),
+    };
+  }
+
+  return {
+    provider: pid,
+    model: def || models[0] || '',
+  };
+}
+
+export function resolveDifficultyTierMatrix(
+  providersStatus,
+  settings = getSettings(),
+  { preferredProvider = '', preset = '' } = {}
+) {
+  const effectivePreset = ['balanced', 'speed', 'quality', 'hybrid'].includes(preset)
+    ? preset
+    : ['balanced', 'speed', 'quality', 'hybrid'].includes(settings?.orchestration?.difficultyPreset)
+      ? settings.orchestration.difficultyPreset
+      : 'balanced';
+
+  const list = Array.isArray(providersStatus?.providers) ? providersStatus.providers : [];
+  const byId = new Map(list.map((p) => [p.id, p]));
+  const realAuthed = list.filter((p) => p.id !== 'simulator' && p.authenticated && (p.models || []).length > 0);
+
+  const pickPrimaryPoolProvider = () => {
+    if (preferredProvider && preferredProvider !== 'simulator') {
+      const pref = byId.get(preferredProvider);
+      if (pref && pref.authenticated && (pref.models || []).length > 0) return pref;
+    }
+    const defSub = byId.get(settings?.providers?.defaultSubProvider || '');
+    if (defSub && defSub.id !== 'simulator' && defSub.authenticated && (defSub.models || []).length > 0) return defSub;
+    const defMain = byId.get(settings?.providers?.defaultMainProvider || '');
+    if (defMain && defMain.id !== 'simulator' && defMain.authenticated && (defMain.models || []).length > 0) return defMain;
+    return realAuthed[0] || byId.get('antigravity') || byId.get('simulator') || null;
+  };
+
+  const primaryProv = pickPrimaryPoolProvider();
+  const agyProv = byId.get('antigravity');
+  const codexProv = byId.get('codex');
+  const claudeProv = byId.get('claude');
+
+  let simple = null;
+  let medium = null;
+  let complex = null;
+
+  if (effectivePreset === 'hybrid' && agyProv?.authenticated && codexProv?.authenticated) {
+    simple = pickProviderModelForTier(agyProv, 'simple', 'balanced');
+    medium = pickProviderModelForTier(codexProv, 'medium', 'balanced');
+    complex =
+      pickProviderModelForTier(agyProv, 'complex', 'balanced') ||
+      pickProviderModelForTier(codexProv, 'complex', 'quality');
+  } else if (effectivePreset === 'hybrid' && agyProv?.authenticated && claudeProv?.authenticated) {
+    simple = pickProviderModelForTier(agyProv, 'simple', 'balanced');
+    medium = pickProviderModelForTier(claudeProv, 'medium', 'balanced');
+    complex = pickProviderModelForTier(agyProv, 'complex', 'quality');
+  } else {
+    const tierPreset = effectivePreset === 'hybrid' ? 'balanced' : effectivePreset;
+    simple = pickProviderModelForTier(primaryProv, 'simple', tierPreset);
+    medium = pickProviderModelForTier(primaryProv, 'medium', tierPreset);
+    complex = pickProviderModelForTier(primaryProv, 'complex', tierPreset);
+  }
+
+  const fallbackProvId = primaryProv?.id || settings?.providers?.defaultSubProvider || 'antigravity';
+  const fallbackModel = primaryProv?.default_model || settings?.providers?.defaultSubModel || 'Gemini Carbon (Low)';
+
+  const normalizeSlot = (slot, diff) => ({
+    difficulty: diff,
+    label: DIFFICULTY_LABELS[diff],
+    provider: slot?.provider || fallbackProvId,
+    model: slot?.model || fallbackModel,
+  });
+
+  return {
+    preset: effectivePreset,
+    simple: normalizeSlot(simple, 'simple'),
+    medium: normalizeSlot(medium, 'medium'),
+    complex: normalizeSlot(complex, 'complex'),
+    authenticatedProviders: realAuthed.map((p) => ({
+      id: p.id,
+      name: p.name,
+      default_model: p.default_model,
+      models: (p.models || []).slice(0, p.id === 'antigravity' ? 80 : 12),
+    })),
+  };
+}
+
+function validateProviderModelChoice(providerId, modelName, providersStatus) {
+  if (!providerId || !modelName) return null;
+  const list = Array.isArray(providersStatus?.providers) ? providersStatus.providers : [];
+  const prov = list.find((p) => p.id === providerId);
+  if (!prov) return null;
+  if (prov.id !== 'simulator' && !prov.authenticated) return null;
+  const models = Array.isArray(prov.models) ? prov.models : [];
+  if (models.length === 0) return { provider: prov.id, model: modelName };
+  if (prov.id === 'antigravity') modelName = agyModelName(modelName, models);
+  const exact = models.find((m) => m.toLowerCase() === String(modelName).trim().toLowerCase());
+  if (exact) return { provider: prov.id, model: exact };
+  return null;
+}
+
+export function resolveSubAgentModelRouting({
+  payload = {},
+  cleanInput = '',
+  activeProvider = 'antigravity',
+  orchestrationPolicy = null,
+  providersStatus = null,
+  settings = getSettings(),
+} = {}) {
+  const orch = orchestrationPolicy || {
+    enabled: settings?.orchestration?.enabled !== false,
+    subAgentModelMode: settings?.orchestration?.subAgentModelMode === 'fixed' ? 'fixed' : 'auto_difficulty',
+    fixedProvider: settings?.orchestration?.subAgentProvider || settings?.providers?.defaultSubProvider || activeProvider,
+    fixedModel: settings?.orchestration?.subAgentModel || settings?.providers?.defaultSubModel || '',
+    difficultyPreset: settings?.orchestration?.difficultyPreset || 'balanced',
+    difficultyMatrix: resolveDifficultyTierMatrix(providersStatus, settings, { preferredProvider: activeProvider }),
+  };
+
+  const { difficulty, source: diffSource } = classifyTaskDifficulty({
+    explicitDifficulty: payload.difficulty,
+    title: payload.title,
+    goal: payload.goal,
+    prompt: payload.prompt || cleanInput,
+    category: payload.category,
+    priority: payload.priority,
+    isolateWorktree: Boolean(payload.isolate_worktree),
+  });
+
+  const matrix =
+    orch.difficultyMatrix ||
+    resolveDifficultyTierMatrix(providersStatus, settings, {
+      preferredProvider: activeProvider,
+      preset: orch.difficultyPreset,
+    });
+  const tierRec = matrix[difficulty] || matrix.medium;
+
+  // Offline Simulator safety: keep execution inside simulator so offline E2E never invokes live CLIs,
+  // while still attaching accurate difficulty & routed recommendation metadata!
+  if (activeProvider === 'simulator') {
+    const fixedProv = orch.fixedProvider || 'simulator';
+    const fixedModel = orch.fixedModel || 'prism-sim-orchestrator';
+    if (orch.subAgentModelMode === 'fixed') {
+      return {
+        provider: 'simulator',
+        model: 'prism-sim-orchestrator',
+        difficulty,
+        difficulty_label: DIFFICULTY_LABELS[difficulty],
+        routing_mode: 'fixed',
+        routing_source: 'user_fixed',
+        routing_reason: `固定子代理策略（目标 ${fixedProv} / ${fixedModel}，离线模拟执行）`,
+        recommended_provider: fixedProv,
+        recommended_model: fixedModel,
+      };
+    }
+    return {
+      provider: 'simulator',
+      model: 'prism-sim-orchestrator',
+      difficulty,
+      difficulty_label: DIFFICULTY_LABELS[difficulty],
+      routing_mode: 'auto_difficulty',
+      routing_source: diffSource === 'explicit' ? 'main_llm_difficulty' : 'heuristic_difficulty',
+      routing_reason: `按「${DIFFICULTY_LABELS[difficulty]}」难度自动选型 → ${tierRec.model}`,
+      recommended_provider: tierRec.provider,
+      recommended_model: tierRec.model,
+    };
+  }
+
+  // Fixed Sub-Agent Model Mode: strictly honor user's chosen fixed sub-agent provider + model
+  if (orch.subAgentModelMode === 'fixed') {
+    const chosenProv = orch.fixedProvider || settings?.providers?.defaultSubProvider || activeProvider;
+    const provList = Array.isArray(providersStatus?.providers) ? providersStatus.providers : [];
+    const provObj = provList.find((p) => p.id === chosenProv);
+    const requestedModel =
+      orch.fixedModel ||
+      (provObj?.id === settings?.providers?.defaultSubProvider ? settings?.providers?.defaultSubModel : '') ||
+      provObj?.default_model ||
+      settings?.providers?.defaultSubModel ||
+      tierRec.model;
+    const chosenModel = chosenProv === 'antigravity' ? agyModelName(requestedModel, provObj?.models) : requestedModel;
+    return {
+      provider: chosenProv,
+      model: chosenModel,
+      difficulty,
+      difficulty_label: DIFFICULTY_LABELS[difficulty],
+      routing_mode: 'fixed',
+      routing_source: 'user_fixed',
+      routing_reason: `固定指定子代理模型（${chosenProv} / ${chosenModel}）`,
+      recommended_provider: chosenProv,
+      recommended_model: chosenModel,
+    };
+  }
+
+  // Auto-Difficulty Mode: validate LLM's explicit choice if provided & valid; otherwise route deterministically by difficulty matrix
+  if (payload.provider && payload.model && payload.provider !== 'simulator') {
+    const validated = validateProviderModelChoice(payload.provider, payload.model, providersStatus);
+    if (validated) {
+      return {
+        provider: validated.provider,
+        model: validated.model,
+        difficulty,
+        difficulty_label: DIFFICULTY_LABELS[difficulty],
+        routing_mode: 'auto_difficulty',
+        routing_source: 'main_llm',
+        routing_reason: `主对话按「${DIFFICULTY_LABELS[difficulty]}」难度自动选派 ${validated.model}`,
+        recommended_provider: validated.provider,
+        recommended_model: validated.model,
+      };
+    }
+  }
+
+  return {
+    provider: tierRec.provider,
+    model: tierRec.model,
+    difficulty,
+    difficulty_label: DIFFICULTY_LABELS[difficulty],
+    routing_mode: 'auto_difficulty',
+    routing_source: diffSource === 'explicit' ? 'difficulty_matrix' : 'heuristic_matrix',
+    routing_reason: `按「${DIFFICULTY_LABELS[difficulty]}」难度自动路由至 ${tierRec.model}`,
+    recommended_provider: tierRec.provider,
+    recommended_model: tierRec.model,
+  };
+}
+
+// ============================================================================
 // Prompt Construction (Letta Core + Shared Index + LCM DAG + Action Protocol)
 // ============================================================================
 
@@ -1189,12 +1655,14 @@ function buildSystemPrompt(
     skillPack = null,
     yoloMode = false,
     fastRouterMode = false,
+    orchestrationPolicy = null,
     recallDepth = 0,
     candidateReport = null,
     clarificationConfirmed = false,
     confirmedDirective = '',
   }
 ) {
+  const injectedMemoryIds = new Set();
   const catMap = new Map(categories.map((c) => [c.slug, c]));
   const catList = categories.map((c) => `${c.slug}(${c.name})`).join(', ');
   const curCatName = catMap.get(ctx.thread.category)?.name || ctx.thread.category;
@@ -1205,8 +1673,8 @@ function buildSystemPrompt(
 0. 动态新建或更新子对话分类（按新项目/垂直领域自动扩展分类，不局限于默认分类！）：
 <prism_action type="upsert_category">{"slug":"robotic-arm","name":"机械臂","description":"机械臂本体建模、URDF构建、运动学求解与可视化仿真","color":"#06B6D4","auto_rules":["机械臂","URDF","运动学","逆解","FK","IK","仿真"]}</prism_action>
 
-1. 分发/新建或唤醒已有分类子对话（支持一次并行分发多个，也支持通过 \`task_key\` + \`depends_on\` 声明多阶段依赖接力流水线，以及 \`isolate_worktree:true\` 开启独立 Git Worktree 隔离修改代码）：
-<prism_action type="dispatch_subtask">{"task_key":"可选阶段标识如step1","depends_on":["可选前置task_key或已有sub_xxx"],"pass_deliverable":true,"isolate_worktree":false,"title":"简明子对话标题","goal":"该子对话的长期目标","category":"robotic-arm","category_name":"机械臂（新建分类时可填）","category_rules":["机械臂","URDF"],"priority":"P0|P1|P2","tags":["标签1","标签2"],"subthread_id":"若路由到已有子对话则填其ID，新建则省略","prompt":"发给该子对话的具体可执行指令"}</prism_action>
+1. 分发/新建或唤醒已有分类子对话（支持一次并行分发多个，也支持通过 \`task_key\` + \`depends_on\` 声明多阶段依赖接力流水线、\`difficulty\` 标注任务难度以便自动匹配子代理模型，以及 \`isolate_worktree:true\` 开启独立 Git Worktree 隔离修改代码）：
+<prism_action type="dispatch_subtask">{"task_key":"可选阶段标识如step1","depends_on":["可选前置task_key或已有sub_xxx"],"pass_deliverable":true,"isolate_worktree":false,"difficulty":"simple|medium|complex","provider":"可选子代理通道id","model":"可选子代理模型名","title":"简明子对话标题","goal":"该子对话的长期目标","category":"robotic-arm","category_name":"机械臂（新建分类时可填）","category_rules":["机械臂","URDF"],"priority":"P0|P1|P2","tags":["标签1","标签2"],"subthread_id":"若路由到已有子对话则填其ID，新建则省略","prompt":"发给该子对话的具体可执行指令"}</prism_action>
 
 2. 重新归类/整理已有子对话（同样支持移动到动态新建的分类）：
 <prism_action type="organize_subthread">{"thread_id":"sub_xxx","category":"robotic-arm","category_name":"机械臂","priority":"P1","status":"running|review|done","title":"可选新标题","tags":["新标签"]}</prism_action>
@@ -1259,9 +1727,40 @@ function buildSystemPrompt(
   - 图像/动图/表情包/网页/工程生成类任务：本轮成品请存放在独立目录中（勿覆盖旧轮次成品），并在最终回复中**只列出本轮新生成的最终成品文件**（\`.gif\` / \`.png\` / \`.webp\` / \`.svg\` / \`.html\` / \`.mp4\`）的**完整绝对文件路径**，Corda 将自动把它们渲染为可交互可视化画廊并高亮推送到「最终产出」栏目。
 - **跨类协作**：即使某个成果属于**其他不同分类**的子对话（例如本对话在 \`${ctx.thread.category}\`，而目标成果在 \`robotic-arm\` 等其他分类），你也可以查看下方「全局共享记忆索引」与「跨分类子对话地图」，并随时调用 \`lcm_grep\` 或 \`read_thread_context\` 直接读取其完整上下文、参数与产出，再基于真实上下文作答！`;
 
+  const orchSections = [];
+  if (isMain && orchestrationPolicy) {
+    if (orchestrationPolicy.enabled === false) {
+      orchSections.push(
+        '=== 编排模式：已关闭（单对话直答模式）===',
+        '- 用户已在输入框关闭「编排模式」。本轮请**直接在主对话内完整回答或处理用户需求**，严禁主动输出 `<prism_action type="dispatch_subtask">` 派发子对话（除非用户在本轮消息中明确要求新建子对话）。',
+        '- 仍可按需执行 `memory_upsert`、`lcm_grep`、`read_thread_context` 等共享记忆读写与检索操作。'
+      );
+    } else if (orchestrationPolicy.subAgentModelMode === 'fixed') {
+      orchSections.push(
+        '=== 编排模式：已开启（固定子代理模型模式）===',
+        `- 用户已在输入框开启「编排模式」并指定所有派发子代理统一使用 **${orchestrationPolicy.fixedProvider} / ${orchestrationPolicy.fixedModel}**。`,
+        '- 请对复杂、多步或可并行拆解的任务照常调用 `dispatch_subtask` 拆分子对话并标注 `difficulty`（`simple` / `medium` / `complex`），系统将自动强制为每个子对话分配用户指定的模型。'
+      );
+    } else {
+      const m = orchestrationPolicy.difficultyMatrix;
+      const catalogLines = (m?.authenticatedProviders || [])
+        .map((p) => `  - ${p.id} (${p.name}): ${p.models.slice(0, p.id === 'antigravity' ? 80 : 8).join(', ')}`)
+        .join('\n');
+      orchSections.push(
+        '=== 编排模式：已开启（主对话按任务难度自动选择子代理模型）===',
+        '- 用户已开启「编排模式 · 按任务难度自动选型」。每次调用 `dispatch_subtask` 时，请务必根据子任务复杂度填写 `difficulty` 字段（`simple` / `medium` / `complex`），并可从下方已认证可用通道中精准填写最优 `provider` 与 `model`（若留空系统将严格按下方难度矩阵自动路由）：',
+        `  - \`simple\`（简单：速查、格式化、翻译、轻量脚本、单点整理）→ **${m?.simple?.provider} / ${m?.simple?.model}**`,
+        `  - \`medium\`（中等：常规功能实现、结构化调研、UI/文档改造、多步集成）→ **${m?.medium?.provider} / ${m?.medium?.model}**`,
+        `  - \`complex\`（复杂：系统架构、跨模块编码、疑难排障、深度前沿综述、算法求解）→ **${m?.complex?.provider} / ${m?.complex?.model}**`,
+        ...(catalogLines ? ['当前已认证可用子代理通道与模型清单（仅限选用下列真实可用模型）：\n' + catalogLines] : [])
+      );
+    }
+  }
+
   const sections = [
     actionGuide,
-    ...(isMain && fastRouterMode
+    ...orchSections,
+    ...(isMain && fastRouterMode && orchestrationPolicy?.enabled !== false
       ? [
           '=== 快慢双脑无阻塞调度模式（Fast Main Router · 已开启）===',
           '- 当前主对话以「无阻塞并发快脑中枢」模式运行，用户可能在你处理本条指令的同时继续下发下一条任务。',
@@ -1356,6 +1855,7 @@ function buildSystemPrompt(
       limit: 6,
     });
     const crossMemLines = related.memories.slice(0, 6).map((m) => {
+      injectedMemoryIds.add(m.id);
       const domName = catMap.get(m.domain)?.name || m.domain;
       const srcInfo = m.source_thread_id ? ` | 来源子对话:${m.source_thread_title || m.source_thread_id}(${m.source_thread_id})` : '';
       return `- [${m.id}|${m.category}|域:${domName}(${m.domain})${srcInfo}] ${m.title}: ${m.content.replace(/\s+/g, ' ').slice(0, 260)}`;
@@ -1408,25 +1908,33 @@ function buildSystemPrompt(
     }
   }
 
-  if (ctx.dagFrontierText) {
-    sections.push(
-      '=== Lossless-Claw (LCM) Historical Summary DAG Frontier (可调用 lcm_expand 无损还原原文) ===',
-      ctx.dagFrontierText
-    );
-  }
-
   if (extraRecallContext) {
     sections.push('=== Lossless & Cross-Category Evidence Retrieved Just Now ===', extraRecallContext);
   }
-
-  return sections.join('\n\n');
+  const required = sections.join('\n\n');
+  const budget = Math.floor(Number(ctx.metrics.budgetTokens));
+  // Keep room for provider wrappers and tool definitions. Never truncate the current request.
+  const available = budget - estimateTokens(required) - estimateTokens(userText) - 1024;
+  if (!Number.isFinite(available) || available < 0) {
+    throw new Error('当前输入与必要系统指令已超出上下文预算，请缩短输入、减少挂载技能或调整上下文预算。');
+  }
+  const summaries = [];
+  let remaining = available;
+  for (const node of [...ctx.frontierSummaries].reverse()) {
+    const text = `<lcm_summary id="${node.id}" depth="${node.depth}">\n标题: ${node.title}\n${node.content}\n</lcm_summary>`;
+    const cost = estimateTokens(text) + 2;
+    if (cost > remaining - Math.min(available / 2, ctx.metrics.tailTokens)) break;
+    summaries.unshift(text);
+    remaining -= cost;
+  }
+  if (summaries.length) sections.push('=== LCM Summary DAG (lcm_expand 可还原原文) ===', ...summaries);
+  return { systemPrompt: sections.join('\n\n'), memoryIds: [...injectedMemoryIds], historyBudget: remaining };
 }
 
-function buildConversationPrompt(ctx, latestUserText) {
+function buildConversationPrompt(ctx, latestUserText, currentId, historyBudget) {
   const historyLines = [];
-  const recent = ctx.freshTail.slice(-14);
-  for (const m of recent) {
-    if (m.role === 'system') continue;
+  const recent = ctx.freshTail.filter(m => m.id !== currentId && m.role !== 'system').slice(-14);
+  for (const m of recent.reverse()) {
     const tag =
       m.role === 'user'
         ? 'USER'
@@ -1435,7 +1943,11 @@ function buildConversationPrompt(ctx, latestUserText) {
           : m.role === 'dispatch'
             ? 'DISPATCH_EVENT'
             : 'ASSISTANT';
-    historyLines.push(`[${tag} #${m.seq}]: ${m.content}`);
+    const line = `[${tag} #${m.seq}]: ${m.content}`;
+    const cost = estimateTokens(line) + 2;
+    if (cost > historyBudget) break;
+    historyLines.unshift(line);
+    historyBudget -= cost;
   }
   return [
     '=== Recent Verbatim Messages (Fresh Tail) ===',
@@ -1457,6 +1969,11 @@ export function submitThreadTurn(
     providerOverride = null,
     modelOverride = null,
     effortOverride = null,
+    orchestrationEnabledOverride = undefined,
+    subAgentModelModeOverride = null,
+    subAgentProviderOverride = null,
+    subAgentModelOverride = null,
+    difficultyPresetOverride = null,
     autoFoldToMain = false,
     dispatchedFromMain = false,
     isAppendedRequirement = false,
@@ -1470,6 +1987,12 @@ export function submitThreadTurn(
     forceParallel = false,
     existingRunId = null,
     existingUserMsg = null,
+    queuedIds = [],
+    mergedTasks = [],
+    taskId = null,
+    retryOf = null,
+    resumeSessionId = null,
+    handoffFrom = null,
   } = {}
 ) {
   const thread = getThread(threadId);
@@ -1478,6 +2001,13 @@ export function submitThreadTurn(
   const cleanInput = String(userText || '').trim();
   if (!cleanInput) throw new Error('消息内容不能为空');
 
+  if (thread.worktree_path) {
+    verifyWorktree(thread.worktree_path, thread.base_repo_dir, thread.worktree_branch);
+    if (thread.working_dir !== thread.worktree_path) throw new Error('执行目录与独立工作树不一致');
+  }
+  if (!handoffFrom && thread.status === 'queued' && thread.handoff_payload?.pending_prompt) {
+    throw new Error('该阶段仍在等待上游任务，请先取消等待或完成上游任务');
+  }
   const curSettings = getSettings();
   const isMain = thread.kind === 'main';
   const activeForThread = getActiveRunsForThread(threadId);
@@ -1493,6 +2023,12 @@ export function submitThreadTurn(
         : activeForThread.length >= maxConc
       : activeForThread.length > 0);
 
+  const requestedOptions = {
+    providerOverride, modelOverride, effortOverride, orchestrationEnabledOverride,
+    subAgentModelModeOverride, subAgentProviderOverride, subAgentModelOverride,
+    difficultyPresetOverride, autoFoldToMain, dispatchedFromMain, isAppendedRequirement,
+    supersedesPriorDeliverable, skipUserMessageAppend, clarificationConfirmed, confirmedDirective,
+  };
   if (shouldQueue) {
     const queueId = `q_${crypto.randomBytes(5).toString('hex')}`;
     const list = pendingQueues.get(threadId) || [];
@@ -1512,21 +2048,19 @@ export function submitThreadTurn(
       promptPreview: makePromptPreview(cleanInput, 72),
       queueMode: isMain ? queueMode : 'queue',
       enqueuedAt: Date.now(),
-      options: {
-        providerOverride,
-        modelOverride,
-        effortOverride,
-        autoFoldToMain,
-        dispatchedFromMain,
-        isAppendedRequirement,
-        supersedesPriorDeliverable,
-        skipUserMessageAppend,
-        clarificationConfirmed,
-        confirmedDirective,
-      },
+      options: { ...requestedOptions, taskId },
       resolve: resolveFn,
       reject: rejectFn,
     };
+    const planned = atomicWrite(db => {
+      const task = taskId ? { id: taskId } : planTask(thread, { title: makePromptPreview(cleanInput) });
+      entry.options.taskId = task.id;
+      db.prepare(`INSERT INTO pending_turns
+        (queue_id, thread_id, content, options_json, queue_mode, enqueued_at, sort_order)
+        VALUES (?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM pending_turns WHERE thread_id=?))`)
+        .run(queueId, threadId, cleanInput, JSON.stringify(entry.options), entry.queueMode, entry.enqueuedAt, threadId);
+      return task;
+    });
     list.push(entry);
     pendingQueues.set(threadId, list);
     broadcastQueueUpdate(threadId);
@@ -1535,6 +2069,7 @@ export function submitThreadTurn(
       accepted: true,
       queued: true,
       queue_id: queueId,
+      task_id: planned.id,
       position: list.length,
       thread_id: threadId,
       run_id: null,
@@ -1547,17 +2082,20 @@ export function submitThreadTurn(
   const activeProvider = providerOverride || thread.provider || 'antigravity';
   const fastRouterEnabled = Boolean(isMain && curSettings.orchestration?.fastRouterMode !== false);
   const fastRouterModel = String(curSettings.orchestration?.fastRouterModel || '').trim();
-  const activeModel =
+  const requestedModel =
     modelOverride ||
     (fastRouterEnabled && fastRouterModel && activeProvider !== 'simulator'
       ? fastRouterModel
-      : thread.model || 'Gemini 4 Carbon (Medium)');
-  const activeEffort = effortOverride || thread.effort || 'medium';
+      : thread.model || 'Gemini Carbon (Medium)');
+  const activeModel = activeProvider === 'antigravity' ? agyModelName(requestedModel) : requestedModel;
+  const activeEffort = (activeProvider === 'antigravity' && agyEffort(activeModel)) ||
+    effortOverride || (activeProvider === 'codex' && thread.provider !== 'codex' && curSettings.providers.codexReasoningEffort) ||
+    thread.effort || 'medium';
 
   if (providerOverride || modelOverride || effortOverride) {
     updateThread(threadId, {
       provider: activeProvider,
-      model: modelOverride || thread.model || activeModel,
+      model: modelOverride ? activeModel : thread.model || activeModel,
       effort: activeEffort,
     });
   }
@@ -1565,17 +2103,46 @@ export function submitThreadTurn(
   const runId = existingRunId || `run_${crypto.randomBytes(6).toString('hex')}`;
   const promptPreview = makePromptPreview(cleanInput, 72);
 
-  let userMsg = existingUserMsg || null;
-  if (!skipUserMessageAppend && recallDepth === 0) {
-    userMsg = appendMessage(threadId, {
-      role: 'user',
-      content: cleanInput,
-      meta: { dispatchedFromMain, run_id: runId },
+  // Claim pending work and save the user input in the same transaction. An interrupted
+  // run with a committed input is never silently replayed on the next startup.
+  const { userMsg, execution } = atomicWrite((db) => {
+    if (queuedIds.length) {
+      const claim = db.prepare('DELETE FROM pending_turns WHERE queue_id=? AND thread_id=?');
+      for (const id of queuedIds) {
+        if (claim.run(id, threadId).changes !== 1) throw new Error('排队指令已取消或已被处理');
+      }
+    }
+    const msg = !resumeSessionId && !skipUserMessageAppend && recallDepth === 0
+      ? appendMessage(threadId, {
+          role: 'user', content: cleanInput,
+          meta: { dispatchedFromMain, run_id: runId, ...(queuedIds.length ? { queue_ids: queuedIds } : {}) },
+        })
+      : existingUserMsg;
+    const execution = beginAttempt({
+      thread, taskId, attemptId: runId, inputId: msg?.id ?? null, retryOf, continuation: Boolean(existingRunId),
+      options: { ...requestedOptions, providerOverride: activeProvider, modelOverride: activeModel, effortOverride: activeEffort },
+      provider: activeProvider, model: activeModel, title: makePromptPreview(cleanInput),
     });
-  }
+    for (const id of mergedTasks) settlePending(id, execution.id);
+    // Consume a staged handoff atomically with appending its first user message.
+    updateThread(threadId, {
+      status: 'running', touchActivity: true,
+      ...(handoffFrom ? {
+        handoff_payload: {
+          ...thread.handoff_payload,
+          pending_prompt: '',
+          handed_off_at: new Date().toISOString(),
+          received_from: handoffFrom,
+        },
+      } : {}),
+    });
+    return { userMsg: msg, execution };
+  });
 
   const controller = new AbortController();
   const runMeta = {
+    execution,
+    resumeSessionId,
     runId,
     threadId,
     controller,
@@ -1593,7 +2160,6 @@ export function submitThreadTurn(
     toolSteps: [],
   };
   activeRuns.set(runId, runMeta);
-  updateThread(threadId, { status: 'running', touchActivity: true });
 
   broadcastEvent('stream_start', {
     run_id: runId,
@@ -1620,6 +2186,11 @@ export function submitThreadTurn(
     activeModel,
     activeEffort,
     fastRouterEnabled,
+    orchestrationEnabledOverride,
+    subAgentModelModeOverride,
+    subAgentProviderOverride,
+    subAgentModelOverride,
+    difficultyPresetOverride,
     userMsg,
     autoFoldToMain,
     dispatchedFromMain,
@@ -1635,12 +2206,22 @@ export function submitThreadTurn(
     accepted: true,
     queued: false,
     queue_id: null,
+    task_id: execution.id, workflow_id: execution.workflow_id,
     position: 0,
     thread_id: threadId,
     run_id: runId,
     user_message: userMsg,
     promise,
   };
+}
+
+export function retryExecution(taskId, expectedAttemptId, { resume = false } = {}) {
+  const { threadId, content, options, inputId, resumeSessionId } = getRetry(taskId, expectedAttemptId, { resume });
+  if (threadHasPendingWork(threadId)) throw new Error('该对话仍有进行中的任务');
+  return submitThreadTurn(threadId, content, {
+    ...options, taskId, retryOf: expectedAttemptId, resumeSessionId,
+    existingUserMsg: resumeSessionId ? { id: inputId, role: 'user', content } : null,
+  });
 }
 
 export async function runThreadTurn(threadId, userText, options = {}) {
@@ -1658,6 +2239,11 @@ async function executeTurnRun({
   activeModel,
   activeEffort,
   fastRouterEnabled,
+  orchestrationEnabledOverride = undefined,
+  subAgentModelModeOverride = null,
+  subAgentProviderOverride = null,
+  subAgentModelOverride = null,
+  difficultyPresetOverride = null,
   userMsg,
   autoFoldToMain,
   dispatchedFromMain,
@@ -1676,63 +2262,86 @@ async function executeTurnRun({
     const isMain = thread.kind === 'main';
     const curSettings = getSettings();
     const yoloMode = Boolean(isMain && curSettings.yolo?.enabled);
+    const orchSettings = curSettings.orchestration || {};
+    const providersStatus = isMain ? await getProvidersStatus().catch(() => null) : null;
+    const orchestrationEnabled =
+      typeof orchestrationEnabledOverride === 'boolean'
+        ? orchestrationEnabledOverride
+        : orchSettings.enabled !== false;
+    const subAgentModelMode =
+      subAgentModelModeOverride === 'fixed' || subAgentModelModeOverride === 'auto_difficulty'
+        ? subAgentModelModeOverride
+        : orchSettings.subAgentModelMode === 'fixed'
+          ? 'fixed'
+          : 'auto_difficulty';
+    const difficultyPreset =
+      ['balanced', 'speed', 'quality', 'hybrid'].includes(difficultyPresetOverride)
+        ? difficultyPresetOverride
+        : ['balanced', 'speed', 'quality', 'hybrid'].includes(orchSettings.difficultyPreset)
+          ? orchSettings.difficultyPreset
+          : 'balanced';
+    const fixedProvider =
+      String(subAgentProviderOverride || orchSettings.subAgentProvider || curSettings.providers?.defaultSubProvider || activeProvider).trim();
+    const requestedFixedModel =
+      String(subAgentModelOverride || orchSettings.subAgentModel || curSettings.providers?.defaultSubModel || '').trim();
+    const fixedModel = fixedProvider === 'antigravity' ? agyModelName(requestedFixedModel) : requestedFixedModel;
+    const difficultyMatrix = isMain
+      ? resolveDifficultyTierMatrix(providersStatus, curSettings, {
+          preferredProvider: activeProvider,
+          preset: difficultyPreset,
+        })
+      : null;
+    const orchestrationPolicy = isMain
+      ? {
+          enabled: orchestrationEnabled,
+          subAgentModelMode,
+          fixedProvider,
+          fixedModel: fixedModel || difficultyMatrix?.medium?.model || '',
+          difficultyPreset,
+          difficultyMatrix,
+        }
+      : null;
+
     const candidateReport =
-      isMain && !clarificationConfirmed ? analyzeMainTaskCandidates(cleanInput, categories) : null;
+      isMain && orchestrationEnabled && !clarificationConfirmed
+        ? analyzeMainTaskCandidates(cleanInput, categories)
+        : null;
     const skillPack = selectSkillsForTurn({ thread: ctx.thread, userText: cleanInput, maxAuto: 2 });
-    const systemPrompt = buildSystemPrompt(ctx, categories, {
+    const { systemPrompt, memoryIds, historyBudget } = buildSystemPrompt(ctx, categories, {
       isMain,
       userText: cleanInput,
       extraRecallContext,
       skillPack,
       yoloMode,
       fastRouterMode: fastRouterEnabled,
+      orchestrationPolicy,
       recallDepth,
       candidateReport,
       clarificationConfirmed,
       confirmedDirective,
     });
-    const prompt = buildConversationPrompt(ctx, cleanInput);
+    const prompt = buildConversationPrompt(ctx, cleanInput, userMsg?.id, historyBudget);
 
-    let rawStreamText = '';
-    let streamThinking = '';
+    const stream = runMeta.stream = createStreamBuffer(runMeta, stripActionTagsForStreaming);
 
     const result = await invokeProvider({
       provider: activeProvider,
       model: activeModel,
       effort: activeEffort,
-      prompt,
-      systemPrompt,
+      // The original AGY session already has the request and tool history.
+      prompt: runMeta.resumeSessionId ? resumeInstruction : prompt,
+      systemPrompt: runMeta.resumeSessionId ? '' : systemPrompt,
       threadId,
       targetHost: thread.target_host || 'local',
+      orchestrationEnabled,
       threadKind: thread.kind,
       threadTitle: thread.title,
       userText: cleanInput,
       cwd: thread.working_dir || process.cwd(),
-      externalSessionId: '', // Stateless fresh prompt with full LCM DAG + Core Memory context so memory stays authoritative
+      externalSessionId: runMeta.resumeSessionId || '',
       signal: controller.signal,
-      onDelta: (delta) => {
-        rawStreamText += delta;
-        const visible = stripActionTagsForStreaming(rawStreamText);
-        runMeta.visibleChars = visible.length;
-        runMeta.stage = 'streaming';
-        broadcastEvent('stream_delta', {
-          run_id: runId,
-          thread_id: threadId,
-          delta,
-          visible_text: visible,
-        });
-      },
-      onThinking: (delta) => {
-        streamThinking += delta;
-        runMeta.thinkingChars = streamThinking.length;
-        if (runMeta.stage === 'connecting') runMeta.stage = 'thinking';
-        broadcastEvent('stream_thinking', {
-          run_id: runId,
-          thread_id: threadId,
-          delta,
-          thinking_text: streamThinking,
-        });
-      },
+      onDelta: stream.text,
+      onThinking: stream.thinking,
       onStatus: (st) => {
         if (st?.stage) runMeta.stage = st.stage;
         broadcastEvent('stream_status', { run_id: runId, thread_id: threadId, status: st });
@@ -1753,9 +2362,10 @@ async function executeTurnRun({
           step,
         });
       },
-    });
+    }).finally(stream.close);
+    if (controller.signal.aborted) throw new Error('生成已被用户中止');
 
-    const { cleanText, actions } = parsePrismActions(result.text || rawStreamText);
+    const { cleanText, actions } = parsePrismActions(result.text || stream.rawText);
 
     // Handle inner Lossless Recall, Cross-Category Sibling Context Reader & Dynamic Skill Loading tools (up to 2 chained passes!)
     const recallActions = actions.filter(
@@ -1886,6 +2496,11 @@ async function executeTurnRun({
           providerOverride: activeProvider,
           modelOverride: activeModel,
           effortOverride: activeEffort,
+          orchestrationEnabledOverride,
+          subAgentModelModeOverride,
+          subAgentProviderOverride,
+          subAgentModelOverride,
+          difficultyPresetOverride,
           autoFoldToMain,
           dispatchedFromMain,
           skipUserMessageAppend: true,
@@ -1895,6 +2510,7 @@ async function executeTurnRun({
           confirmedDirective,
           forceParallel: true,
           existingRunId: runId,
+          taskId: runMeta.execution.id,
           existingUserMsg: userMsg,
         });
       }
@@ -1925,29 +2541,59 @@ async function executeTurnRun({
 
     // Execute all orchestration, dynamic taxonomy & memory actions!
     // Always run upsert_category actions FIRST so newly created domain categories exist before dispatching sub-threads!
-    // If clarification is required this turn, hold back premature dispatch_subtask until user confirms!
-    const effectiveActions = clarificationObj
+    // If clarification is required this turn — OR if Orchestration Mode is OFF (unless explicitly confirmed new sub) — hold back dispatch_subtask!
+    const suppressDispatch =
+      Boolean(clarificationObj) ||
+      (isMain && !orchestrationEnabled && confirmedDirective !== 'create_new_subthread');
+    const effectiveActions = suppressDispatch
       ? actions.filter((a) => a.type !== 'dispatch_subtask' && a.type !== 'clarify_intent')
       : actions.filter((a) => a.type !== 'clarify_intent');
-    const orderedActions = [
+    const orderedActions = orderDispatches([
       ...effectiveActions.filter((a) => a.type === 'upsert_category'),
       ...effectiveActions.filter((a) => a.type !== 'upsert_category'),
-    ];
+    ], getThread);
     const executedActions = [];
     const subTasksToLaunch = [];
     let explicitFoldSummary = '';
-    const usedSubThreadIds = new Set();
-    const dispatchedKeyMap = new Map(); // task_key -> subThread.id for same-turn DAG dependencies
-    const repoDispatchCounts = new Map(); // repoRoot -> count of engineering/code sub-threads in this turn/active
-    const totalDispatchesInTurn = orderedActions.filter((a) => a.type === 'dispatch_subtask').length;
-
-    // Seed active repo usage counts so parallel coding sub-threads targeting the same Git repo get Worktree isolation
-    for (const liveRun of activeRuns.values()) {
-      if (liveRun.threadKind === 'sub') {
-        const liveT = getThread(liveRun.threadId);
-        const repoRoot = liveT ? detectGitRepoRoot(liveT.base_repo_dir || liveT.working_dir) : null;
-        if (repoRoot) repoDispatchCounts.set(repoRoot, (repoDispatchCounts.get(repoRoot) || 0) + 1);
+    const dispatchedKeyMap = new Map();
+    const plannedTasks = new Map();
+    const dispatches = isMain ? orderedActions.filter(a => a.type === 'dispatch_subtask') : [];
+    const usedSubThreadIds = new Set(dispatches.map(a => a.payload.subthread_id).filter(Boolean));
+    const placements = new Map();
+    const repoUsers = new Map();
+    const baseCommits = new Map();
+    const registerRepo = (repo, id) => {
+      if (!repo) return;
+      if (!repoUsers.has(repo)) repoUsers.set(repo, new Set());
+      repoUsers.get(repo).add(id);
+    };
+    if (dispatches.length) {
+      for (const live of activeRuns.values()) {
+        if (live.threadKind !== 'sub') continue;
+        const t = getThread(live.threadId);
+        if (t) registerRepo(detectGitRepoRoot(t.base_repo_dir || t.working_dir), t.id);
       }
+    }
+    // Resolve the whole batch first. Counting during launch left the first writer on the base checkout.
+    for (const action of dispatches) {
+      const p = action.payload;
+      const explicit = p.subthread_id ? getThread(p.subthread_id) : null;
+      const reuse = explicit ? null : findHighlyMatchingReusableSubThread(p, cleanInput, {
+        usedSubThreadIds, confirmedDirective, totalDispatchesInTurn: dispatches.length,
+      });
+      const existing = explicit || reuse?.thread;
+      if (existing) usedSubThreadIds.add(existing.id);
+      const cwd = existing?.base_repo_dir || existing?.working_dir || p.working_dir || thread.working_dir;
+      const repoRoot = detectGitRepoRoot(cwd);
+      const category = p.category || existing?.category || classifyTextCategory(p.prompt || p.goal || cleanInput).category;
+      const coding = ['engineering', 'coding', 'code', 'development'].includes(category) || !!p.isolate_worktree;
+      if (coding) registerRepo(repoRoot, existing?.id || action);
+      placements.set(action, { existing, reuse, cwd, repoRoot, coding });
+    }
+    for (const placement of placements.values()) {
+      const root = placement.repoRoot;
+      if (!root || !placement.coding || baseCommits.has(root)) continue;
+      try { baseCommits.set(root, readBaseCommit(root)); } catch { baseCommits.set(root, null); }
     }
 
     if (clarificationObj) {
@@ -1959,8 +2605,12 @@ async function executeTurnRun({
       });
     }
 
+    const failedTaskKeys = new Set();
     for (const act of orderedActions) {
       try {
+        if (act.type === 'dispatch_subtask' && act.payload.depends_on?.some(k => failedTaskKeys.has(String(k).trim()))) {
+          throw new Error('上游任务启动失败，下游已暂停');
+        }
         if (act.type === 'upsert_category' && act.payload && (act.payload.slug || act.payload.name)) {
           const p = act.payload;
           const savedCat = upsertCategory({
@@ -1981,26 +2631,31 @@ async function executeTurnRun({
           });
         } else if (act.type === 'dispatch_subtask' && act.payload && isMain) {
           const p = act.payload;
-          let targetSub = p.subthread_id ? getThread(p.subthread_id) : null;
-          let autoReused = false;
-          let evolvedTitle = null;
-
-          // Deterministic high-affinity workflow reuse guardrail:
-          // If the model forgot `subthread_id` for a highly matching existing specialist workflow
-          // (e.g. "哈士奇动态表情包绘制与动图生成" vs existing "小猫动态表情包绘制与动图生成"),
-          // seamlessly continue in the existing sub-thread and generalize its title!
-          if (!targetSub) {
-            const reuseHit = findHighlyMatchingReusableSubThread(p, cleanInput, {
-              usedSubThreadIds,
-              confirmedDirective,
-              totalDispatchesInTurn,
-            });
-            if (reuseHit?.thread) {
-              targetSub = reuseHit.thread;
-              autoReused = true;
-              evolvedTitle = reuseHit.generalizedTitle;
-            }
+          const { existing, reuse, cwd, repoRoot, coding } = placements.get(act);
+          let targetSub = existing;
+          const autoReused = Boolean(reuse);
+          const evolvedTitle = reuse?.generalizedTitle;
+          if (existing && existing.kind !== 'sub') throw new Error('只能派发到子对话');
+          if (existing?.status === 'queued' && existing.handoff_payload?.pending_prompt) {
+            throw new Error('该子对话仍在等待前置任务，已保留原交接');
           }
+          const isolate = Boolean(p.isolate_worktree || (repoRoot && coding &&
+            curSettings.orchestration?.autoWorktreeForParallelCode !== false && repoUsers.get(repoRoot)?.size > 1));
+          if (existing && !existing.worktree_path && isolate && threadHasPendingWork(existing.id)) {
+            throw new Error('执行中的子对话无法切换工作树，请完成后重试');
+          }
+          if (existing && p.depends_on?.length && threadHasPendingWork(existing.id)) {
+            throw new Error('依赖任务不能覆盖运行中的子对话');
+          }
+
+          const routedModel = resolveSubAgentModelRouting({
+            payload: p,
+            cleanInput,
+            activeProvider,
+            orchestrationPolicy,
+            providersStatus,
+            settings: curSettings,
+          });
 
           const isNew = !targetSub;
           if (!targetSub) {
@@ -2015,10 +2670,10 @@ async function executeTurnRun({
               category_icon: p.category_icon,
               priority: p.priority,
               tags: p.tags,
-              provider: p.provider || (activeProvider === 'simulator' ? 'simulator' : undefined),
-              model: p.model || (activeProvider === 'simulator' ? 'prism-sim-orchestrator' : undefined),
+              provider: routedModel.provider,
+              model: routedModel.model,
               parent_thread_id: threadId,
-              working_dir: thread.working_dir,
+              working_dir: cwd,
               target_host: p.target_host || 'local',
               status: 'queued',
             });
@@ -2035,6 +2690,8 @@ async function executeTurnRun({
                 category_description: p.category_description,
                 category_rules: p.category_rules,
                 priority: p.priority || targetSub.priority,
+                provider: routedModel.provider,
+                model: routedModel.model,
                 touchActivity: true,
               }) || targetSub;
 
@@ -2043,17 +2700,38 @@ async function executeTurnRun({
                 event_type: 'reuse_subthread',
                 source_thread_id: threadId,
                 target_thread_id: targetSub.id,
-                summary: `命中高契合已有子对话，已自动复用「${targetSub.title}」(${targetSub.id}) 继续执行，避免重复新建`,
+                summary: `命中高契合已有子对话，已自动复用「${targetSub.title}」(${targetSub.id}) 继续执行（${routedModel.routing_reason}）`,
                 payload: {
                   proposed_title: p.title,
                   reused_thread_id: targetSub.id,
                   evolved_title: nextTitle || targetSub.title,
+                  difficulty: routedModel.difficulty,
+                  routing_mode: routedModel.routing_mode,
+                  provider: routedModel.provider,
+                  model: routedModel.model,
                 },
               });
             }
           }
 
-          usedSubThreadIds.add(targetSub.id);
+          recordCollabEvent({
+            event_type: 'model_routed',
+            source_thread_id: threadId,
+            target_thread_id: targetSub.id,
+            entity_id: targetSub.id,
+            summary: `子代理选型「${targetSub.title}」：${routedModel.routing_reason}`,
+            payload: {
+              difficulty: routedModel.difficulty,
+              difficulty_label: routedModel.difficulty_label,
+              routing_mode: routedModel.routing_mode,
+              routing_source: routedModel.routing_source,
+              provider: routedModel.provider,
+              model: routedModel.model,
+              recommended_provider: routedModel.recommended_provider,
+              recommended_model: routedModel.recommended_model,
+            },
+          });
+
           if (p.task_key) {
             dispatchedKeyMap.set(String(p.task_key).trim(), targetSub.id);
           }
@@ -2071,27 +2749,29 @@ async function executeTurnRun({
                 .filter((id) => id && id !== targetSub.id)
             ),
           ];
-          const unmetDepIds = resolvedDepIds.filter((id) => getThread(id)?.status !== 'done');
+          const dependencies = Object.fromEntries(resolvedDepIds.map(id => [
+            id, plannedTasks.get(id)?.id || lastTask(id)?.id || null,
+          ]));
+          const unmetDepIds = resolvedDepIds.filter(id => dependencies[id]
+            ? !completedSource(dependencies[id], id) : getThread(id)?.status !== 'done');
 
-          // Automatic Git Worktree Isolation (P1-B): isolate when explicitly requested OR when 2+ coding sub-threads
-          // target the same Git repository simultaneously (prevents file & git lock collisions!)
-          const repoRoot = detectGitRepoRoot(p.working_dir || targetSub.base_repo_dir || targetSub.working_dir || thread.working_dir);
-          const isCodeSub = targetSub.category === 'engineering' || Boolean(p.isolate_worktree);
-          if (repoRoot && isCodeSub) {
-            repoDispatchCounts.set(repoRoot, (repoDispatchCounts.get(repoRoot) || 0) + 1);
+          if (isolate && (!repoRoot || !baseCommits.get(repoRoot) || targetSub.target_host !== 'local')) {
+            updateThread(targetSub.id, { status: 'review' });
+            throw new Error('无法确认本地 Git 隔离起点或执行主机，已暂停派发');
           }
-          const shouldAutoWorktree =
-            Boolean(repoRoot) &&
-            !targetSub.worktree_path &&
-            (p.isolate_worktree === true ||
-              (curSettings.orchestration?.autoWorktreeForParallelCode !== false &&
-                isCodeSub &&
-                isNew &&
-                (repoDispatchCounts.get(repoRoot) || 0) >= 2 &&
-                activeProvider !== 'simulator'));
-
-          if (shouldAutoWorktree && repoRoot) {
-            const wt = ensureWorktreeForThread(targetSub.id, repoRoot);
+          if (targetSub.worktree_path) {
+            try {
+              verifyWorktree(targetSub.worktree_path, targetSub.base_repo_dir, targetSub.worktree_branch);
+            } catch (error) {
+              updateThread(targetSub.id, { status: 'review' });
+              throw error;
+            }
+          } else if (isolate) {
+            const wt = ensureWorktreeForThread(targetSub.id, repoRoot, { baseCommit: baseCommits.get(repoRoot) });
+            if (!wt.ok) {
+              updateThread(targetSub.id, { status: 'review' });
+              throw new Error(wt.error || '无法创建独立工作树，已暂停派发');
+            }
             if (wt.ok) {
               targetSub =
                 updateThread(targetSub.id, {
@@ -2121,9 +2801,14 @@ async function executeTurnRun({
             : isAddendum
               ? `【原报告追加要求 · 融合更新唯一最终版】用户对本子对话此前产出的报告追加了新的要求。请将原有完整结论与本次新增要求深度整合，直接输出一份独立、完整、可直接替代旧版的最新最终报告（包含原有核心信息与本次追加维度）。\n\n${baseSubPrompt}`
               : !isNew
-                ? `【复用同源工作流子对话·新一轮独立任务】请直接复用本子对话已验证的工具链与经验；若生成新文件/动图/报告，请存放在全新独立输出目录中，勿覆盖或混入此前轮次的旧成品。\n\n${baseSubPrompt}`
+                ? `【复用同源工作流子对话·新一轮独立任务】请直接复用本子对话已验证的工具链与经验；若生成新文件，请存放在全新独立输出目录中，勿覆盖或混入此前轮次的旧成品。\n\n${baseSubPrompt}`
                 : baseSubPrompt;
 
+          const task = planTask(targetSub, {
+            parent: runMeta.execution, dependencies,
+            status: unmetDepIds.length ? 'waiting' : 'queued',
+          });
+          plannedTasks.set(targetSub.id, task);
           if (unmetDepIds.length > 0) {
             // Stage in Task Dependency DAG until all upstream sub-threads finish & hand off!
             targetSub =
@@ -2131,6 +2816,8 @@ async function executeTurnRun({
                 status: 'queued',
                 depends_on: resolvedDepIds,
                 handoff_payload: {
+                  task_id: task.id,
+                  dependencies,
                   pending_prompt: subPrompt,
                   pass_deliverable: p.pass_deliverable !== false,
                   dispatched_from_main: true,
@@ -2147,8 +2834,9 @@ async function executeTurnRun({
               payload: { depends_on: resolvedDepIds, unmet: unmetDepIds },
             });
           } else {
-            if (resolvedDepIds.length > 0) {
-              targetSub = updateThread(targetSub.id, { depends_on: resolvedDepIds }) || targetSub;
+            if (resolvedDepIds.length || targetSub.depends_on?.length) {
+              targetSub = updateThread(targetSub.id, { depends_on: resolvedDepIds,
+                handoff_payload: { task_id: task.id, dependencies, handed_off_at: new Date().toISOString() } }) || targetSub;
             }
             if (isInFlightTarget) {
               recordCollabEvent({
@@ -2160,8 +2848,8 @@ async function executeTurnRun({
               });
             }
             subTasksToLaunch.push({
-              subThread: targetSub,
-              prompt: subPrompt,
+              taskId: task.id, subThread: targetSub,
+              prompt: p.pass_deliverable === false ? subPrompt : withUpstreamResults(subPrompt, resolvedDepIds, dependencies),
               isAppendedRequirement: isInFlightTarget,
               supersedesPriorDeliverable: isAddendum,
             });
@@ -2169,6 +2857,7 @@ async function executeTurnRun({
 
           executedActions.push({
             type: 'dispatch_subtask',
+            task_id: task.id, workflow_id: task.workflow_id,
             is_new: isNew,
             reused: !isNew,
             auto_reused: autoReused,
@@ -2181,6 +2870,13 @@ async function executeTurnRun({
             priority: targetSub.priority,
             provider: targetSub.provider,
             model: targetSub.model,
+            difficulty: routedModel.difficulty,
+            difficulty_label: routedModel.difficulty_label,
+            routing_mode: routedModel.routing_mode,
+            routing_source: routedModel.routing_source,
+            routing_reason: routedModel.routing_reason,
+            recommended_provider: routedModel.recommended_provider,
+            recommended_model: routedModel.recommended_model,
             prompt: subPrompt,
           });
         } else if (act.type === 'organize_subthread' && act.payload?.thread_id) {
@@ -2243,11 +2939,17 @@ async function executeTurnRun({
           });
         }
       } catch (err) {
+        if (act.type === 'dispatch_subtask') {
+          for (const key of [act.payload.task_key, act.payload.subthread_id]) {
+            if (key) failedTaskKeys.add(String(key).trim());
+          }
+        }
         executedActions.push({ type: act.type, error: err.message });
       }
     }
 
-    const rawFinalText =
+    const dispatchFailure = executedActions.find(a => a.type === 'dispatch_subtask' && a.error);
+    const rawFinalText = dispatchFailure ? `部分任务未派发：${dispatchFailure.error}` :
       clarificationObj && clarificationObj.source === 'guardrail' && actions.some((a) => a.type === 'dispatch_subtask')
         ? `检测到多个与当前描述相近的历史任务，为避免误判已暂缓自动派发，请先在下方确认具体目标：`
         : cleanText ||
@@ -2345,6 +3047,12 @@ async function executeTurnRun({
       }
     }
 
+    // Report formatting is advisory. Missing mandatory assets or invalid output
+    // must not activate dependent work, success memories or final deliverables.
+    if (controller.signal.aborted || activeRuns.get(runId) !== runMeta) throw new Error('生成已被用户中止');
+    const blockingChecks = qualityGate?.checks.filter(c => !c.ok && c.id !== 'report_structure') || [];
+    if (dispatchFailure) blockingChecks.push({ id: 'dispatch', detail: dispatchFailure.error });
+    let needsReview = blockingChecks.length > 0;
     const mainIsDispatchOnly = isMain && subTasksToLaunch.length > 0;
     const tieredYoloArtifacts = clarificationObj
       ? []
@@ -2366,6 +3074,10 @@ async function executeTurnRun({
     if (thread.kind === 'sub' && thread.worktree_path) {
       const cpRes = createWorktreeCheckpointCommit(thread.worktree_path, promptPreview || thread.title);
       if (cpRes.ok && cpRes.commit) turnGitCommit = cpRes.commit;
+      else {
+        needsReview = true;
+        blockingChecks.push({ id: 'checkpoint', detail: '工作树检查点未能提交，请核对未保存变更' });
+      }
       const diffRes = getWorktreeDiff(thread.worktree_path, thread.base_repo_dir, thread.worktree_branch);
       if (diffRes.is_git && (!diffRes.clean || diffRes.commits_ahead > 0)) {
         turnGitDiff = diffRes;
@@ -2389,8 +3101,8 @@ async function executeTurnRun({
           tool_count: Array.isArray(result.toolSteps) ? result.toolSteps.length : runMeta.toolSteps.length,
           token_in: Number(result.usage?.input_tokens || 0),
           token_out: Number(result.usage?.output_tokens || 0),
-          memory_hits: Array.isArray(ctx?.sharedMemories) ? ctx.sharedMemories.length : 0,
-          status: 'done',
+          memory_hits: memoryIds.length,
+          status: needsReview ? 'review' : 'done',
         });
       } catch {
         return null;
@@ -2407,45 +3119,82 @@ async function executeTurnRun({
       });
     }
 
-    const assistantMsg = appendMessage(threadId, {
-      role: 'assistant',
-      content: finalText,
-      thinking: result.thinking || streamThinking,
-      meta: {
-        run_id: runId,
-        reply_to_message_id: userMsg?.id || undefined,
-        prompt_preview: promptPreview || undefined,
-        provider: actualProvider,
-        model: actualModel,
-        failover_from: result.failover_from || undefined,
-        target_host: thread.target_host || 'local',
-        trace: traceRecord || undefined,
-        usage: result.usage || {},
-        actions: executedActions,
-        tool_steps: result.toolSteps || [],
-        media: discoveredMedia.length > 0 ? discoveredMedia : undefined,
-        quality_gate: qualityGate
-          ? {
-              passed: qualityGate.passed,
-              score: qualityGate.score,
-              checks: qualityGate.checks,
-              verified_at: qualityGate.verified_at,
-            }
-          : undefined,
-        git_diff: turnGitDiff || undefined,
-        yolo_brief: yoloExtracted.brief,
-        yolo_artifacts: tieredYoloArtifacts,
-        clarification: clarificationObj || undefined,
-        clarification_confirmed: clarificationConfirmed || undefined,
-        loaded_skills: skillPack.activeSkills.map((s) => ({
-          id: s.id,
-          name: s.name,
-          reason: s.reason,
-          sources: s.sources,
-        })),
-        recalled_evidence: Boolean(extraRecallContext),
-      },
+    const remainingRuns = getActiveRunsForThread(threadId).length - 1;
+    const queuedBehind = thread.kind === 'sub' ? pendingQueues.get(threadId) || [] : [];
+    const deferFoldForAppended =
+      thread.kind === 'sub' &&
+      (autoFoldToMain || explicitFoldSummary) &&
+      queuedBehind.some((q) => q.options?.isAppendedRequirement);
+
+    // Update status: Main stays 'running' if sibling concurrent runs are active;
+    // Sub stays 'running' when appended requirements are waiting to merge into ONE final deliverable!
+    const nextStatus =
+      remainingRuns > 0 || deferFoldForAppended
+        ? 'running'
+        : thread.kind === 'main'
+          ? 'idle'
+          : needsReview ? 'review' : autoFoldToMain
+            ? 'done'
+            : 'idle';
+    // The result and the attempt that owns it must survive a restart together.
+    const assistantMsg = atomicWrite(() => {
+      const message = appendMessage(threadId, {
+        role: 'assistant',
+        content: finalText,
+        thinking: result.thinking || stream.reasoning,
+        meta: {
+          run_id: runId,
+          task_id: runMeta.execution.id, workflow_id: runMeta.execution.workflow_id,
+          reply_to_message_id: userMsg?.id || undefined,
+          prompt_preview: promptPreview || undefined,
+          provider: actualProvider,
+          model: actualModel,
+          failover_from: result.failover_from || undefined,
+          target_host: thread.target_host || 'local',
+          trace: traceRecord || undefined,
+          usage: result.usage || {},
+          actions: executedActions,
+          tool_steps: result.toolSteps || [],
+          media: discoveredMedia.length > 0 ? discoveredMedia : undefined,
+          needs_review: needsReview,
+          quality_gate: qualityGate
+            ? {
+                passed: qualityGate.passed,
+                score: qualityGate.score,
+                checks: qualityGate.checks,
+                verified_at: qualityGate.verified_at,
+              }
+            : undefined,
+          git_diff: turnGitDiff || undefined,
+          yolo_brief: yoloExtracted.brief,
+          yolo_artifacts: tieredYoloArtifacts,
+          clarification: clarificationObj || undefined,
+          clarification_confirmed: clarificationConfirmed || undefined,
+          loaded_skills: skillPack.activeSkills.map((s) => ({
+            id: s.id,
+            name: s.name,
+            reason: s.reason,
+            sources: s.sources,
+          })),
+          recalled_evidence: Boolean(extraRecallContext),
+        },
+      });
+
+      updateThread(threadId, {
+        status: nextStatus,
+        ...(explicitFoldSummary && !needsReview && !deferFoldForAppended ? { fold_summary: explicitFoldSummary } : {}),
+        touchActivity: true,
+      });
+
+      const mergedInto = deferFoldForAppended ? queuedBehind.find(q => q.options?.isAppendedRequirement)?.options.taskId : null;
+      if (!finishAttempt(runId, mergedInto ? 'merged' : needsReview ? 'review' : 'done', {
+        mergedInto,
+        messageId: message.id, provider: actualProvider, model: actualModel,
+        detail: blockingChecks.map(c => c.detail || c.label).join('、'),
+      })) throw new Error('该执行已结束，忽略迟到的结果');
+      return message;
     });
+    activeRuns.delete(runId);
 
     // Record turn-level checkpoint anchor for Fork / Rewind
     try {
@@ -2496,30 +3245,6 @@ async function executeTurnRun({
       updateThread(threadId, { external_session_id: result.externalSessionId });
     }
 
-    activeRuns.delete(runId);
-    const remainingRuns = getActiveRunsForThread(threadId).length;
-    const queuedBehind = thread.kind === 'sub' ? pendingQueues.get(threadId) || [] : [];
-    const deferFoldForAppended =
-      thread.kind === 'sub' &&
-      (autoFoldToMain || explicitFoldSummary) &&
-      queuedBehind.some((q) => q.options?.isAppendedRequirement);
-
-    // Update status: Main stays 'running' if sibling concurrent runs are active;
-    // Sub stays 'running' when appended requirements are waiting to merge into ONE final deliverable!
-    const nextStatus =
-      remainingRuns > 0 || deferFoldForAppended
-        ? 'running'
-        : thread.kind === 'main'
-          ? 'idle'
-          : autoFoldToMain
-            ? 'done'
-            : 'idle';
-    updateThread(threadId, {
-      status: nextStatus,
-      ...(explicitFoldSummary && !deferFoldForAppended ? { fold_summary: explicitFoldSummary } : {}),
-      touchActivity: true,
-    });
-
     broadcastEvent('stream_end', {
       run_id: runId,
       thread_id: threadId,
@@ -2541,6 +3266,12 @@ async function executeTurnRun({
         target_thread_id: 'main',
         summary: `「${thread.title}」初稿已完成，检测到 ${queuedBehind.length} 条追加要求待融合，暂缓交付并继续合并生成唯一最终结果`,
         payload: { queued_count: queuedBehind.length },
+      });
+    } else if (needsReview && (autoFoldToMain || explicitFoldSummary)) {
+      appendMessage('main', {
+        role: 'system',
+        content: `「${thread.title}」需要复核：${blockingChecks.map(c => c.detail || c.label).join('、')}`,
+        meta: { needs_review: true, from_thread_id: threadId, run_id: runId },
       });
     } else if (thread.kind === 'sub' && (autoFoldToMain || explicitFoldSummary)) {
       const foldSummary =
@@ -2572,24 +3303,19 @@ async function executeTurnRun({
     // zero race window where the in-flight turn could finish and fold prematurely before the addendum enters the queue!
     for (const item of subTasksToLaunch) {
       const launchOpts = {
+        taskId: item.taskId,
         autoFoldToMain: true,
         dispatchedFromMain: true,
         isAppendedRequirement: Boolean(item.isAppendedRequirement),
         supersedesPriorDeliverable: Boolean(item.supersedesPriorDeliverable),
       };
-      if (hasActiveRunsForThread(item.subThread.id) || (pendingQueues.get(item.subThread.id)?.length || 0) > 0) {
-        try {
-          const submitted = submitThreadTurn(item.subThread.id, item.prompt, launchOpts);
-          submitted.promise.catch(() => {});
-        } catch {
-          // ignore
-        }
-      } else {
-        setTimeout(() => {
-          runThreadTurn(item.subThread.id, item.prompt, launchOpts).catch(() => {
-            // Error message and stream_error already recorded inside runThreadTurn
-          });
-        }, 60);
+      // Register the run or persist the queued request before acknowledging dispatch.
+      try {
+        const submitted = submitThreadTurn(item.subThread.id, item.prompt, launchOpts);
+        submitted.promise.catch(() => {}); // Execution errors are recorded by executeTurnRun.
+      } catch (error) {
+        interruptPending(item.taskId, error.message);
+        updateThread(item.subThread.id, { status: 'review' });
       }
     }
 
@@ -2605,12 +3331,27 @@ async function executeTurnRun({
 
     return {
       run_id: runId,
+      task_id: runMeta.execution.id, workflow_id: runMeta.execution.workflow_id,
       user_message: userMsg,
       assistant_message: assistantMsg,
+      needs_review: needsReview,
       actions: executedActions,
       dispatched: subTasksToLaunch.map((s) => s.subThread),
     };
   } catch (err) {
+    // An aborted or replaced run must not overwrite the successor's thread status.
+    if (controller.signal.aborted || (activeRuns.has(runId) && activeRuns.get(runId) !== runMeta)) throw err;
+    const timedOut = err.code === 'AGY_IDLE_TIMEOUT' && activeProvider === 'antigravity';
+    if (!finishAttempt(runId, 'failed', {
+      detail: err.message, agySession: timedOut ? err.externalSessionId : null,
+    })) throw err;
+    if (timedOut) {
+      try {
+        recordTaskTrace({ run_id: runId, thread_id: threadId, provider: activeProvider,
+          model: activeModel, target_host: thread.target_host || 'local', status: 'failed',
+          duration_ms: Date.now() - runMeta.startedAt, tool_count: err.toolCount || 0, error: err.message });
+      } catch { /* A trace failure must not prevent releasing the active run. */ }
+    }
     activeRuns.delete(runId);
     const remainingRuns = getActiveRunsForThread(threadId).length;
     if (err?.externalSessionId) {
@@ -2824,22 +3565,8 @@ export async function resolveClarification(
       };
     }
 
-    if (isInFlightConfirm) {
-      try {
-        const submitted = submitThreadTurn(targetSub.id, subPrompt, confirmRunOpts);
-        submitted.promise.catch((err) => {
-          console.error(`[Corda] Confirmed appended sub-thread ${targetSub.id} error:`, err.message);
-        });
-      } catch (err) {
-        console.error(`[Corda] Confirmed appended enqueue ${targetSub.id} error:`, err.message);
-      }
-    } else {
-      setTimeout(() => {
-        runThreadTurn(targetSub.id, subPrompt, confirmRunOpts).catch((err) => {
-          console.error(`[Corda] Confirmed sub-thread ${targetSub.id} error:`, err.message);
-        });
-      }, 30);
-    }
+    const submitted = submitThreadTurn(targetSub.id, subPrompt, confirmRunOpts);
+    submitted.promise.catch(err => console.error('[Corda] 子任务执行失败', err.message));
 
     return {
       accepted: true,
@@ -2926,36 +3653,30 @@ function buildCleanFoldBrief(subTitle, rawSummary, media = []) {
   return `「${title}」已完成，完整报告已送达右侧「最终产出」。`;
 }
 
-function pickBestSubThreadDeliverable(subThreadId, sub, { explicitContent = '' } = {}) {
+function pickBestSubThreadDeliverable(subThreadId, sub, { explicitContent = '', sourceMessageId = null } = {}) {
   const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT id, seq, role, content, meta_json, created_at FROM messages WHERE thread_id = ? AND role IN ('user', 'assistant') ORDER BY seq DESC LIMIT 16`
-    )
-    .all(subThreadId);
-
-  const assistants = rows.filter((r) => r.role === 'assistant' && !isRawToolEchoText(r.content));
-  // Prefer the latest substantial assistant reply; if latest is tiny (<300 chars) and an earlier reply is a full report (>1000 chars), pick the full report!
-  let bestAssist = assistants[0] || null;
-  if (bestAssist && (bestAssist.content || '').trim().length < 360) {
-    const fuller = assistants.find((a) => (a.content || '').trim().length >= 800);
-    if (fuller) bestAssist = fuller;
+  // A short correction supersedes a long draft. Never select by message length.
+  const bestAssist = sourceMessageId
+    ? db.prepare("SELECT * FROM messages WHERE thread_id=? AND id=? AND role='assistant'").get(subThreadId, sourceMessageId)
+    : db.prepare("SELECT * FROM messages WHERE thread_id=? AND role='assistant' ORDER BY seq DESC LIMIT 1").get(subThreadId);
+  if (sourceMessageId && !bestAssist) throw new Error('指定的交付消息已撤回或不属于当前子对话');
+  const meta = safeJson(bestAssist?.meta_json, {});
+  if (meta.needs_review || isRawToolEchoText(bestAssist?.content || '')) {
+    if (sourceMessageId) throw new Error('所选消息尚未通过交付检查');
+    if (bestAssist) return { messageId: null, fullContent: '', media: [] };
   }
-
-  // Pair strictly with the immediately preceding user message for THIS turn's time window!
-  const pairedUser = bestAssist
-    ? rows.find((r) => r.role === 'user' && r.seq < bestAssist.seq) || null
-    : rows.find((r) => r.role === 'user') || null;
-
-  const bestToolSteps = [];
-  if (bestAssist) {
-    try {
-      const m = JSON.parse(bestAssist.meta_json || '{}');
-      if (Array.isArray(m.tool_steps)) bestToolSteps.push(...m.tool_steps);
-    } catch {
-      // ignore
-    }
+  const fold = db.prepare(`SELECT m.meta_json FROM thread_deliveries d JOIN messages m ON m.id=d.fold_id
+      WHERE d.thread_id=? AND d.source_id IS ? ORDER BY m.seq DESC LIMIT 1`).get(subThreadId, bestAssist?.id ?? null);
+  const snapshot = fold && safeJson(fold.meta_json, {}).deliverable;
+  if (!explicitContent && snapshot) {
+    return { messageId: bestAssist?.id ?? null, fullContent: snapshot.content, media: snapshot.media || [],
+      createdAt: snapshot.created_at, snapshot };
   }
+  const pairedUser = bestAssist && db.prepare(
+    "SELECT * FROM messages WHERE thread_id=? AND role='user' AND seq<? ORDER BY seq DESC LIMIT 1"
+  ).get(subThreadId, bestAssist.seq);
+
+  const bestToolSteps = Array.isArray(meta.tool_steps) ? meta.tool_steps : [];
 
   const primaryTexts = [];
   if (explicitContent && !isRawToolEchoText(explicitContent)) primaryTexts.push(explicitContent);
@@ -3003,12 +3724,17 @@ export function foldSubThreadToMain(
 ) {
   const sub = getThread(subThreadId);
   if (!sub || sub.kind !== 'sub') throw new Error('Sub-thread not found');
+  if (sub.status === 'review' && !sourceMessageId) throw new Error('请先核对该任务的交付结果');
   const catObj = findCategory(sub.category);
   const catName = catObj?.name || sub.category;
 
   const picked = pickBestSubThreadDeliverable(subThreadId, sub, {
+    sourceMessageId,
     explicitContent: fullContent && !isRawToolEchoText(fullContent) ? fullContent : '',
   });
+  if (!picked.messageId && !fullContent && !customSummary && sub.message_count) {
+    throw new Error('当前没有可交付的有效消息');
+  }
   const authoritativeContent =
     (fullContent && !isRawToolEchoText(fullContent) ? fullContent : '') ||
     picked.fullContent ||
@@ -3066,21 +3792,26 @@ export function foldSubThreadToMain(
     touchActivity: true,
   });
 
-  const foldMsg = appendMessage('main', {
-    role: 'fold',
-    content: summary,
-    meta: {
-      from_thread_id: sub.id,
-      from_thread_title: sub.title,
-      from_category: sub.category,
-      from_category_name: catName,
-      from_provider: sub.provider,
-      from_model: sub.model,
-      source_message_id: sourceMessageId || picked.messageId,
-      yolo_brief: yoloBrief,
-      is_completion_report: true,
-      deliverable,
-    },
+  const foldMsg = atomicWrite(db => {
+    const msg = appendMessage('main', {
+      role: 'fold',
+      content: summary,
+      meta: {
+        from_thread_id: sub.id,
+        from_thread_title: sub.title,
+        from_category: sub.category,
+        from_category_name: catName,
+        from_provider: sub.provider,
+        from_model: sub.model,
+        source_message_id: sourceMessageId || picked.messageId,
+        yolo_brief: yoloBrief,
+        is_completion_report: true,
+        deliverable,
+      },
+    });
+    db.prepare('INSERT INTO thread_deliveries (fold_id,thread_id,source_id) VALUES (?,?,?)')
+      .run(msg.id, sub.id, picked.messageId);
+    return msg;
   });
 
   broadcastEvent('deliverable_ready', {
@@ -3126,6 +3857,23 @@ export function foldSubThreadToMain(
   return { fold_message: foldMsg, summary, deliverable, awakened_dependents: awakened };
 }
 
+function withUpstreamResults(prompt, deps, dependencies) {
+  if (!deps.length) return prompt;
+  const blocks = deps.map(id => {
+    const thread = getThread(id);
+    const sourceMessageId = dependencies[id] ? completedSource(dependencies[id], id) : null;
+    if (!thread || (dependencies[id] && !sourceMessageId)) throw new Error('上游交付版本不可用，已停止交接');
+    const picked = pickBestSubThreadDeliverable(id, thread, { sourceMessageId });
+    const media = (picked.media || []).slice(0, 8).map(m => '  - [' + m.kind + '] ' + m.path);
+    return [
+      `### 上游已完成任务：「${thread.title}」(${id})`,
+      String(picked.fullContent || '(无正文摘要)').slice(0, 2600),
+      ...(media.length ? ['产出文件：\n' + media.join('\n')] : []),
+    ].join('\n');
+  });
+  return `=== 上游阶段自动交接成果 (Task DAG Handoff) ===\n${blocks.join('\n\n')}\n\n=== 本阶段执行指令 ===\n${prompt}`;
+}
+
 /**
  * Automatic Task Dependency DAG Handoff (LangGraph / CrewAI Flow style):
  * Checks all queued downstream sub-threads waiting on `completedThreadId`.
@@ -3139,7 +3887,8 @@ export function triggerDependentSubThreads(completedThreadId) {
 
   for (const cand of allSubs) {
     const deps = Array.isArray(cand.depends_on) ? cand.depends_on : [];
-    if (deps.length === 0 || !deps.includes(completedThreadId)) continue;
+    if (cand.status !== 'queued' || !deps.length) continue;
+    if (completedThreadId ? !deps.includes(completedThreadId) : !cand.handoff_payload?.pending_prompt) continue;
     if (cand.handoff_payload?.handed_off_at) continue;
     if (hasActiveRunsForThread(cand.id)) continue;
 
@@ -3151,53 +3900,35 @@ export function triggerDependentSubThreads(completedThreadId) {
     }
     if (!pendingPrompt) continue;
 
+    const dependencies = cand.handoff_payload?.dependencies || {};
     // Verify EVERY upstream dependency is now completed
     const allDepsDone = deps.every((depId) => {
+      if (dependencies[depId]) return Boolean(completedSource(dependencies[depId], depId));
       const up = byId.get(depId) || getThread(depId);
       return up && up.status === 'done';
     });
     if (!allDepsDone) continue;
 
-    // Gather upstream deliverables to hand off cleanly
-    const passDeliverable = cand.handoff_payload?.pass_deliverable !== false;
-    const handoffBlocks = [];
-    if (passDeliverable) {
-      for (const depId of deps) {
-        const up = byId.get(depId) || getThread(depId);
-        if (!up) continue;
-        const picked = pickBestSubThreadDeliverable(depId, up);
-        const excerpt = String(picked.fullContent || up.fold_summary || '').slice(0, 2600);
-        const mediaLines = (picked.media || []).slice(0, 8).map((m) => `  - [${m.kind}] ${m.path}`);
-        handoffBlocks.push(
-          [
-            `### 上游已完成任务：「${up.title}」(${up.id})`,
-            excerpt || '(无正文摘要)',
-            ...(mediaLines.length > 0 ? ['产出文件：\n' + mediaLines.join('\n')] : []),
-          ].join('\n')
-        );
-      }
+    const finalPrompt = cand.handoff_payload?.pass_deliverable === false
+      ? pendingPrompt : withUpstreamResults(pendingPrompt, deps, dependencies);
+    try {
+      const submitted = submitThreadTurn(cand.id, finalPrompt, {
+        autoFoldToMain: true,
+        dispatchedFromMain: true,
+        handoffFrom: deps,
+        taskId: cand.handoff_payload?.task_id || null,
+      });
+      submitted.promise.catch(() => {}); // Execution errors are recorded by executeTurnRun.
+    } catch (error) {
+      interruptPending(cand.handoff_payload?.task_id, error.message);
+      updateThread(cand.id, { status: 'review' });
+      continue;
     }
-
-    const finalPrompt =
-      handoffBlocks.length > 0
-        ? `=== 上游阶段自动交接成果 (Task DAG Handoff) ===\n${handoffBlocks.join('\n\n')}\n\n=== 本阶段执行指令 ===\n${pendingPrompt}`
-        : pendingPrompt;
-
-    updateThread(cand.id, {
-      status: 'queued',
-      handoff_payload: {
-        ...cand.handoff_payload,
-        pending_prompt: '',
-        handed_off_at: new Date().toISOString(),
-        received_from: deps,
-      },
-      touchActivity: true,
-    });
 
     const upNames = deps.map((id) => `「${byId.get(id)?.title || id}」`).join('、');
     recordCollabEvent({
       event_type: 'dag_handoff',
-      source_thread_id: completedThreadId,
+      source_thread_id: completedThreadId ?? deps[0],
       target_thread_id: cand.id,
       entity_id: cand.id,
       summary: `阶段接力唤醒：上游 ${upNames} 已完成 → 自动注入成果并启动下游「${cand.title}」`,
@@ -3205,12 +3936,6 @@ export function triggerDependentSubThreads(completedThreadId) {
     });
 
     awakened.push(cand.id);
-    setTimeout(() => {
-      runThreadTurn(cand.id, finalPrompt, {
-        autoFoldToMain: true,
-        dispatchedFromMain: true,
-      }).catch(() => {});
-    }, 40);
   }
 
   return awakened;
@@ -3243,8 +3968,8 @@ export function listRecentDeliverables({ limit = 16 } = {}) {
     .filter(
       (t) =>
         t.kind === 'sub' &&
-        t.id.startsWith('sub_') &&
-        (t.status === 'done' || t.status === 'review' || Boolean(t.fold_summary) || t.message_count >= 2)
+        t.id.startsWith('sub_') && t.status !== 'review' &&
+        (t.status === 'done' || Boolean(t.fold_summary) || t.message_count >= 2)
     )
     .slice(0, limit);
 
@@ -3259,6 +3984,7 @@ export function listRecentDeliverables({ limit = 16 } = {}) {
       try {
         const row = getDb().prepare(`SELECT meta_json FROM messages WHERE id = ?`).get(picked.messageId);
         const m = JSON.parse(row?.meta_json || '{}');
+        if (m.needs_review) continue;
         if (m.quality_gate) storedGate = m.quality_gate;
         if (m.trace) storedTrace = m.trace;
       } catch {
@@ -3278,14 +4004,14 @@ export function listRecentDeliverables({ limit = 16 } = {}) {
       if (d.is_git && (!d.clean || d.commits_ahead > 0)) liveGitDiff = d;
     }
     out.push({
-      id: `deliv:${sub.id}`,
+      id: picked.snapshot?.id || `deliv:${sub.id}:${picked.messageId || 'legacy'}`,
       tier: 'final',
       kind: 'deliverable',
       title: sub.title,
       summary: brief,
       content: picked.fullContent,
       media: picked.media,
-      quality_gate: storedGate,
+      quality_gate: picked.snapshot?.quality_gate || storedGate,
       git_diff: liveGitDiff,
       trace: storedTrace,
       thread_id: sub.id,

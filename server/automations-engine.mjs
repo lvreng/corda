@@ -76,16 +76,31 @@ export function computeNextRunIso(auto, fromDate = new Date()) {
     const mins = Math.max(1, Number(auto.interval_minutes) || 60);
     return new Date(fromDate.getTime() + mins * 60000).toISOString();
   }
-  // Scan ahead up to 14 days minute-by-minute for next matching 5-field cron slot
-  const probe = new Date(fromDate.getTime());
-  probe.setSeconds(0, 0);
-  probe.setMinutes(probe.getMinutes() + 1);
-  const maxIter = 14 * 24 * 60;
-  for (let i = 0; i < maxIter; i++) {
-    if (matchesCronExpression(auto.schedule_expr, probe)) {
-      return probe.toISOString();
+  // Check calendar dates first. Even a leap-day/weekday combination may be
+  // decades away. Preserve the existing day-of-month AND weekday convention.
+  const fields = String(auto.schedule_expr || '').trim().split(/\s+/);
+  if (fields.length !== 5 || !Number.isFinite(fromDate.getTime())) return null;
+  const slots = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 6]].map(([min, max], i) => {
+    const values = new Set();
+    for (let n = min; n <= max; n++) if (matchCronField(fields[i], n, min, max)) values.add(n);
+    return values;
+  });
+  if (slots.some(set => !set.size)) return null;
+  const [minutes, hours, days, months, weekdays] = slots;
+  const day = new Date(fromDate);
+  day.setHours(12, 0, 0, 0);
+  // A full Gregorian cycle covers every possible weekday/date pairing.
+  for (let i = 0; i < 146097; i++, day.setDate(day.getDate() + 1)) {
+    if (!months.has(day.getMonth() + 1) || !days.has(day.getDate()) || !weekdays.has(day.getDay())) continue;
+    for (const h of hours) {
+      if (!i && h < fromDate.getHours()) continue;
+      for (const m of minutes) {
+        if (!i && h === fromDate.getHours() && m <= fromDate.getMinutes()) continue;
+        const next = new Date(day);
+        next.setHours(h, m, 0, 0);
+        if (next.getHours() === h && next.getMinutes() === m && next > fromDate) return next.toISOString();
+      }
     }
-    probe.setMinutes(probe.getMinutes() + 1);
   }
   return null;
 }
@@ -134,6 +149,7 @@ export function createAutomation(input = {}) {
     now
   );
 
+  if (enabled && !nextRun && triggerType === 'cron') throw new Error('Cron 无有效的下一次执行时间');
   const db = getDb();
   db.prepare(`
     INSERT INTO automations (
@@ -191,6 +207,7 @@ export function updateAutomation(id, patch = {}) {
 
   const now = new Date();
   const nextRun = computeNextRunIso(next, now);
+  if (next.enabled && next.trigger_type === 'cron' && !nextRun) throw new Error('Cron 无有效的下一次执行时间');
   const db = getDb();
   db.prepare(`
     UPDATE automations SET
@@ -302,6 +319,15 @@ export async function triggerAutomation(id, { triggerSource = 'manual', extraPro
         autoFoldToMain: true,
       });
       const finishedAt = new Date().toISOString();
+      if (res?.needs_review || res?.cancelled) {
+        const status = res.cancelled ? 'cancelled' : 'review';
+        const summary = res.cancelled ? '任务已取消' : '产出需要复核';
+        db.prepare('UPDATE automation_runs SET status=?, summary=?, finished_at=? WHERE id=?')
+          .run(status, summary, finishedAt, runId);
+        db.prepare('UPDATE automations SET last_status=?, updated_at=? WHERE id=?').run(status, finishedAt, id);
+        broadcastEvent('automations_changed', { action: status, automation: getAutomation(id), run_id: runId });
+        return { ok: false, run_id: runId, thread_id: targetThread.id, status, summary };
+      }
       const summaryText = String(res?.assistant_message?.content || res?.summary || '执行完成').slice(0, 300);
       db.prepare(`UPDATE automation_runs SET status = 'done', summary = ?, finished_at = ? WHERE id = ?`).run(
         summaryText,
@@ -344,6 +370,12 @@ export async function triggerAutomation(id, { triggerSource = 'manual', extraPro
 export function startAutomationsDaemon(dispatcher) {
   dispatchCallback = dispatcher;
   if (timerHandle) return;
+  // Repair enabled monthly schedules saved without a next date by earlier versions.
+  for (const job of listAutomations()) {
+    if (!job.enabled || job.trigger_type !== 'cron' || job.next_run_at) continue;
+    const next = computeNextRunIso(job);
+    if (next) getDb().prepare('UPDATE automations SET next_run_at=? WHERE id=?').run(next, job.id);
+  }
   // Tick every 30s to evaluate due scheduled automations
   timerHandle = setInterval(() => {
     try {

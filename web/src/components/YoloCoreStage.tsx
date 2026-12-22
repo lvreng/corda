@@ -26,6 +26,7 @@ import {
   triggerSonarPulse,
 } from '../motion/springEngine';
 import type {
+  AppSettings,
   CategoryItem,
   ContextMetrics,
   MessageItem,
@@ -43,6 +44,7 @@ import { GeminiGalaxyCanvas } from './GeminiGalaxyCanvas';
 import { LivingContextVial } from './LivingContextVial';
 import { MarkdownView } from './MarkdownView';
 import { ModelCascadePicker } from './ModelCascadePicker';
+import { OrchestrationCascadePicker, type OrchestrationPatch } from './OrchestrationCascadePicker';
 import { PrismCascadeMenu, type CascadeMenuItem } from './PrismCascadeMenu';
 import {
   AnimArrowUpLaunchIcon,
@@ -69,6 +71,10 @@ interface YoloCoreStageProps {
   queuedItems?: QueuedTurnItem[];
   nonBlockingMain?: boolean;
   maxMainConcurrency?: number;
+  orchestration?: AppSettings['orchestration'];
+  defaultSubProvider?: string;
+  defaultSubModel?: string;
+  onUpdateOrchestration?: (patch: OrchestrationPatch) => void;
   isRunning: boolean;
   activeRuns: Set<string>;
   mode: 'light' | 'dark';
@@ -80,7 +86,17 @@ interface YoloCoreStageProps {
   artifactCount: number;
   onSendMessage: (
     content: string,
-    opts: { provider: string; model: string; auto_fold: boolean; queue_mode?: 'parallel' | 'queue' }
+    opts: {
+      provider: string;
+      model: string;
+      orchestration_enabled?: boolean;
+      sub_model_mode?: 'auto_difficulty' | 'fixed';
+      sub_provider?: string;
+      sub_model?: string;
+      difficulty_preset?: 'balanced' | 'speed' | 'quality' | 'hybrid';
+      auto_fold: boolean;
+      queue_mode?: 'parallel' | 'queue';
+    }
   ) => void;
   onStop: (runId?: string) => void;
   onCancelQueueItem?: (queueId: string) => void;
@@ -313,6 +329,10 @@ export const YoloCoreStage: React.FC<YoloCoreStageProps> = ({
   queuedItems = [],
   nonBlockingMain = true,
   maxMainConcurrency = 4,
+  orchestration,
+  defaultSubProvider,
+  defaultSubModel,
+  onUpdateOrchestration,
   isRunning,
   activeRuns,
   mode,
@@ -541,6 +561,11 @@ export const YoloCoreStage: React.FC<YoloCoreStageProps> = ({
     onSendMessage(text, {
       provider: thread.provider,
       model: thread.model,
+      orchestration_enabled: orchestration?.enabled !== false,
+      sub_model_mode: orchestration?.subAgentModelMode === 'fixed' ? 'fixed' : 'auto_difficulty',
+      sub_provider: orchestration?.subAgentProvider || defaultSubProvider || undefined,
+      sub_model: orchestration?.subAgentModel || defaultSubModel || undefined,
+      difficulty_preset: orchestration?.difficultyPreset || 'balanced',
       auto_fold: false,
       queue_mode: effectiveSendMode,
     });
@@ -1076,13 +1101,28 @@ export const YoloCoreStage: React.FC<YoloCoreStageProps> = ({
 
             <div className="composer-bar">
               <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-                <ModelCascadePicker
-                  providers={providerList}
-                  providerId={thread.provider}
-                  model={thread.model}
-                  mode={mode}
-                  onChange={handleModelChange}
-                />
+                {onUpdateOrchestration ? (
+                  <OrchestrationCascadePicker
+                    providers={providerList}
+                    mainProviderId={thread.provider}
+                    mainModel={thread.model}
+                    orchestration={orchestration}
+                    defaultSubProvider={defaultSubProvider}
+                    defaultSubModel={defaultSubModel}
+                    mode={mode}
+                    compact
+                    onChangeMainModel={handleModelChange}
+                    onUpdateOrchestration={onUpdateOrchestration}
+                  />
+                ) : (
+                  <ModelCascadePicker
+                    providers={providerList}
+                    providerId={thread.provider}
+                    model={thread.model}
+                    mode={mode}
+                    onChange={handleModelChange}
+                  />
+                )}
 
                 <button
                   ref={skillBtnRef}

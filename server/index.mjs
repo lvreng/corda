@@ -3,6 +3,7 @@
  * Zero external runtime dependencies — runs natively on Node.js 22+.
  */
 
+import { CORDA_VERSION } from './version.mjs';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -17,6 +18,7 @@ import {
   ROOT_DIR,
   updateSettingSection,
 } from './db.mjs';
+import { acknowledgeExecution, listExecutions } from './execution-engine.mjs';
 import { addSseClient, broadcastEvent, listCollabEvents } from './events.mjs';
 import {
   archiveMemory,
@@ -58,15 +60,20 @@ import {
   listRecentDeliverables,
   promoteQueuedItem,
   recoverOrphanedRuns,
+  resumePendingTurns,
+  retryExecution,
+  sendStreamSnapshots,
   resolveClarification,
+  resolveDifficultyTierMatrix,
   runSleepTimeCycle,
   runThreadTurn,
   startSleepTimeDaemon,
   stopThreadRun,
   submitThreadTurn,
+  threadHasPendingWork,
 } from './orchestrator.mjs';
 import { validateSafeMediaFile } from './media-utils.mjs';
-import { getProvidersStatus, getQuotaStatus } from './providers.mjs';
+import { getProvidersStatus, getQuotaStatus, invalidateProviderStatus } from './providers.mjs';
 import {
   approveSkillDraft,
   deleteSkillDraft,
@@ -130,6 +137,12 @@ import {
 import { AGENT_CONTEXT_SCHEMA } from '../bin/corda.mjs';
 import { clearDaemonState } from './daemon.mjs';
 import {
+  discoverExternalConversations,
+  importExternalConversations,
+  importFromFilePayload,
+  runFullAntigravitySync,
+} from './import-engine.mjs';
+import {
   createPairingSession,
   disableTailscaleServe,
   disableVpsTunnel,
@@ -157,7 +170,6 @@ const WEB_DIST_DIR = path.join(ROOT_DIR, 'web', 'dist');
 const ANDROID_APK_PATH = path.join(ROOT_DIR, 'dist', 'Corda-Mobile.apk');
 const API_SESSION_TOKEN = process.env.PRISMCLAW_API_TOKEN || crypto.randomBytes(24).toString('hex');
 const SERVER_STARTED_AT = new Date().toISOString();
-const CORDA_VERSION = '2.0.0';
 let activeHttpServerRef = null;
 
 const DESIGN_MODE_PICKER_SCRIPT = `<script>(function(){
@@ -276,6 +288,12 @@ const MIME_TYPES = {
   '.woff2': 'font/woff2',
 };
 
+// Never include stored provider credentials in a bootstrap or settings response.
+function publicSettings(settings) {
+  const { openaiCompatApiKey, ...providers } = settings.providers;
+  return { ...settings, providers: { ...providers, openaiCompatKeyConfigured: Boolean(openaiCompatApiKey) } };
+}
+
 function sendJson(res, status, data, extraHeaders = {}) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
@@ -286,12 +304,12 @@ function sendJson(res, status, data, extraHeaders = {}) {
   res.end(body);
 }
 
-async function readBody(req) {
+async function readBody(req, maxBytes = 2 * 1024 * 1024) {
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
     total += chunk.length;
-    if (total > 2 * 1024 * 1024) throw new Error('Payload too large');
+    if (total > maxBytes) throw new Error('Payload too large');
     chunks.push(chunk);
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
@@ -554,6 +572,7 @@ async function handleApi(req, res, urlObj, authCtx = { isRemote: false, device: 
     });
     res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, ts: new Date().toISOString() })}\n\n`);
     addSseClient(res);
+    sendStreamSnapshots(res);
     const keepalive = setInterval(() => {
       try {
         res.write(': ping\n\n');
@@ -582,7 +601,7 @@ async function handleApi(req, res, urlObj, authCtx = { isRemote: false, device: 
       memories: listMemories({ status: 'all', limit: 500 }),
       dag: getDagOverview(null),
       events: listCollabEvents(80),
-      settings: getSettings(),
+      settings: publicSettings(getSettings()),
       providers,
       skills_catalog,
       skill_drafts: listSkillDrafts({ status: 'all' }),
@@ -616,6 +635,19 @@ async function handleApi(req, res, urlObj, authCtx = { isRemote: false, device: 
     const body = await readBody(req);
     const out = registerDeliverable(body || {});
     return sendJson(res, 201, out);
+  }
+
+  // Orchestration Difficulty Tier Matrix Preview (live authenticated provider routing)
+  if (method === 'GET' && pathname === '/api/orchestration/matrix') {
+    const preset = urlObj.searchParams.get('preset') || '';
+    const preferredProvider = urlObj.searchParams.get('provider') || '';
+    const settings = getSettings();
+    const providersStatus = await getProvidersStatus();
+    const matrix = resolveDifficultyTierMatrix(providersStatus, settings, { preferredProvider, preset });
+    return sendJson(res, 200, {
+      orchestration: settings.orchestration,
+      matrix,
+    });
   }
 
   // Machine-readable CLI & Agent Schema (`corda agent-context --json`)
@@ -849,20 +881,30 @@ async function handleApi(req, res, urlObj, authCtx = { isRemote: false, device: 
 
   // Settings
   if (method === 'GET' && pathname === '/api/settings') {
-    return sendJson(res, 200, getSettings());
+    return sendJson(res, 200, publicSettings(getSettings()));
   }
   if (method === 'PATCH' && pathname === '/api/settings') {
     const body = await readBody(req);
     let updated = getSettings();
     for (const [section, patch] of Object.entries(body || {})) {
       if (patch && typeof patch === 'object') {
+        if (section === 'providers') {
+          delete patch.openaiCompatKeyConfigured;
+          // An omitted key preserves the saved value only for an unchanged endpoint.
+          if ('openaiCompatBaseUrl' in patch && patch.openaiCompatBaseUrl !== updated.providers.openaiCompatBaseUrl) {
+            patch.openaiCompatApiKey ??= '';
+          }
+        }
         updated = updateSettingSection(section, patch);
       }
     }
     if (body.providers) {
-      await getProvidersStatus({ forceRefresh: true });
+      // A slider change should not wait for account probes or spawn another CLI.
+      const defaultsOnly = Object.keys(body.providers).every((key) => /^default(Main|Sub)(Provider|Model)$/.test(key));
+      if (defaultsOnly) invalidateProviderStatus();
+      else await getProvidersStatus({ forceRefresh: true, refreshModels: false });
     }
-    return sendJson(res, 200, updated);
+    return sendJson(res, 200, publicSettings(updated));
   }
 
   // Categories
@@ -900,6 +942,9 @@ async function handleApi(req, res, urlObj, authCtx = { isRemote: false, device: 
     const t = getThread(threadId);
     if (!t) return sendJson(res, 404, { error: 'Thread not found' });
 
+    if (threadHasPendingWork(threadId)) {
+      return sendJson(res, 409, { error: '请先等待任务和排队指令完成' });
+    }
     if (wtAction === 'enable') {
       const wt = ensureWorktreeForThread(threadId, t.base_repo_dir || t.working_dir || process.cwd());
       if (!wt.ok) return sendJson(res, 400, { error: wt.error });
@@ -919,6 +964,9 @@ async function handleApi(req, res, urlObj, authCtx = { isRemote: false, device: 
     }
     if (wtAction === 'merge') {
       const resMerge = mergeWorktreeToBase(t.worktree_path, t.base_repo_dir, t.worktree_branch);
+      if (resMerge.ok && resMerge.cleanup && !resMerge.cleanup.removed_worktree) {
+        return sendJson(res, 200, { ...resMerge, thread: t });
+      }
       if (!resMerge.ok) return sendJson(res, resMerge.conflict ? 409 : 400, { ...resMerge, reason: resMerge.error });
       const updated = updateThread(threadId, {
         working_dir: t.base_repo_dir || t.working_dir,
@@ -928,7 +976,8 @@ async function handleApi(req, res, urlObj, authCtx = { isRemote: false, device: 
       return sendJson(res, 200, { ...resMerge, thread: updated });
     }
     if (wtAction === 'discard') {
-      const resDisc = discardWorktree(t.worktree_path, t.base_repo_dir, t.worktree_branch);
+      const resDisc = discardWorktree(t.worktree_path, t.base_repo_dir, t.worktree_branch, { force: true });
+      if (!resDisc.removed_worktree) return sendJson(res, 409, resDisc);
       const updated = updateThread(threadId, {
         working_dir: t.base_repo_dir || t.working_dir,
         worktree_path: '',
@@ -965,6 +1014,9 @@ async function handleApi(req, res, urlObj, authCtx = { isRemote: false, device: 
       const body = await readBody(req);
       const targetMsgId = body.to_message_id || body.up_to_message_id;
       if (!targetMsgId) return sendJson(res, 400, { error: '缺少 to_message_id / up_to_message_id 参数' });
+      if (threadHasPendingWork(threadId)) {
+        return sendJson(res, 409, { error: '请先结束正在运行或排队的指令再回溯' });
+      }
       const result = rewindThreadToMessage(threadId, targetMsgId);
       return sendJson(res, 200, {
         ok: true,
@@ -987,6 +1039,9 @@ async function handleApi(req, res, urlObj, authCtx = { isRemote: false, device: 
       return sendJson(res, 200, { thread: updated });
     }
     if (method === 'DELETE' && !subAction) {
+      if (threadHasPendingWork(threadId)) {
+        return sendJson(res, 409, { error: '请先结束正在运行或排队的指令再删除' });
+      }
       deleteSubThread(threadId);
       return sendJson(res, 200, { ok: true });
     }
@@ -1017,6 +1072,12 @@ async function handleApi(req, res, urlObj, authCtx = { isRemote: false, device: 
         providerOverride: body.provider,
         modelOverride: body.model,
         effortOverride: body.effort,
+        orchestrationEnabledOverride:
+          typeof body.orchestration_enabled === 'boolean' ? body.orchestration_enabled : undefined,
+        subAgentModelModeOverride: body.sub_model_mode || null,
+        subAgentProviderOverride: body.sub_provider || null,
+        subAgentModelOverride: body.sub_model || null,
+        difficultyPresetOverride: body.difficulty_preset || null,
         autoFoldToMain: Boolean(body.auto_fold),
         queueMode,
       });
@@ -1039,6 +1100,8 @@ async function handleApi(req, res, urlObj, authCtx = { isRemote: false, device: 
         accepted: true,
         thread_id: threadId,
         run_id: submitted.run_id || null,
+        task_id: submitted.task_id,
+        workflow_id: submitted.workflow_id,
         queued: Boolean(submitted.queued),
         queue_id: submitted.queue_id || null,
         position: submitted.position || 0,
@@ -1227,6 +1290,51 @@ async function handleApi(req, res, urlObj, authCtx = { isRemote: false, device: 
       const updated = updateSkillPreference(skillId, body);
       return updated ? sendJson(res, 200, { skill: updated }) : sendJson(res, 404, { error: 'Skill not found' });
     }
+  }
+
+  // Universal External Agent Conversations Importer (Antigravity / Codex / Claude Code / Cursor / File)
+  if (method === 'GET' && pathname === '/api/imports/discover') {
+    if (authCtx.isRemote) {
+      return sendJson(res, 403, { error: '本机外部 Agent 目录扫描仅限电脑本机调用' });
+    }
+    const source = urlObj.searchParams.get('source') || 'all';
+    const query = urlObj.searchParams.get('q') || '';
+    const limit = Number(urlObj.searchParams.get('limit') || 100);
+    const data = await discoverExternalConversations({ source, query, limit });
+    return sendJson(res, 200, data);
+  }
+
+  if (method === 'POST' && pathname === '/api/imports/run') {
+    if (authCtx.isRemote) {
+      return sendJson(res, 403, { error: '本机外部 Agent 对话导入仅限电脑本机调用' });
+    }
+    const body = await readBody(req);
+    const out = await importExternalConversations({
+      items: Array.isArray(body.items) ? body.items : [],
+      category: String(body.category || ''),
+      extractMemory: body.extract_memory !== false,
+    });
+    return sendJson(res, out.ok ? 200 : 400, out);
+  }
+
+  if (method === 'POST' && pathname === '/api/imports/file') {
+    const body = await readBody(req, 12 * 1024 * 1024);
+    const out = importFromFilePayload({
+      filename: String(body.filename || 'imported.md'),
+      content: String(body.content || ''),
+      title: String(body.title || ''),
+      category: String(body.category || ''),
+      extractMemory: body.extract_memory !== false,
+    });
+    return sendJson(res, out.ok ? 200 : 400, out);
+  }
+
+  if (method === 'POST' && pathname === '/api/imports/antigravity/sync') {
+    if (authCtx.isRemote) {
+      return sendJson(res, 403, { error: 'Antigravity 全量同步仅限电脑本机调用' });
+    }
+    const out = await runFullAntigravitySync();
+    return sendJson(res, out.ok ? 200 : 500, out);
   }
 
   // Antigravity Zero-Impact Import Manifest Status
@@ -1424,7 +1532,7 @@ async function handleApi(req, res, urlObj, authCtx = { isRemote: false, device: 
   }
 
   // ============================================================================
-  // Corda 2.0 APIs: Worktree Cleanup, Review Annotations, Needs-You, Automations,
+  // Corda APIs: Worktree Cleanup, Review Annotations, Needs-You, Automations,
   // Interactive PTY Host, SSH Compute Hosts, Task Traces & 3-Tier Local Extensions
   // ============================================================================
 
@@ -1466,11 +1574,11 @@ async function handleApi(req, res, urlObj, authCtx = { isRemote: false, device: 
       return sendJson(res, 400, { error: '当前没有待发回的开放行级批注' });
     }
     const revisionPrompt = buildAnnotationsRevisionPrompt(open, body.extra_note || '');
-    markAnnotationsSent(open.map((a) => a.id));
     const submitted = submitThreadTurn(threadId, revisionPrompt, {
       autoFoldToMain: threadId !== 'main',
       queueMode: 'parallel',
     });
+    markAnnotationsSent(open.map((a) => a.id));
     if (body.sync) {
       const resTurn = await submitted.promise;
       return sendJson(res, 200, { ok: true, dispatched_count: open.length, thread_id: threadId, result: resTurn });
@@ -1487,6 +1595,33 @@ async function handleApi(req, res, urlObj, authCtx = { isRemote: false, device: 
   const annDelMatch = pathname.match(/^\/api\/annotations\/([^/]+)$/);
   if (annDelMatch && method === 'DELETE') {
     return sendJson(res, 200, deleteReviewAnnotation(decodeURIComponent(annDelMatch[1])));
+  }
+
+  if (method === 'GET' && pathname === '/api/executions') {
+    const tasks = listExecutions({
+      threadId: urlObj.searchParams.get('threadId'),
+      workflowId: urlObj.searchParams.get('workflowId'),
+      limit: urlObj.searchParams.get('limit') || 60,
+    });
+    return sendJson(res, 200, { tasks });
+  }
+  const execution = pathname.match(/^\/api\/executions\/(task_[\da-f-]+)\/(retry|resume|acknowledge)$/);
+  if (method === 'POST' && execution) {
+    const body = await readBody(req);
+    if (!body?.attempt_id || typeof body.attempt_id !== 'string') {
+      return sendJson(res, 400, { error: '请提供本次执行标识' });
+    }
+    try {
+      if (execution[2] === 'acknowledge') {
+        acknowledgeExecution(execution[1], body.attempt_id);
+        return sendJson(res, 200, { ok: true });
+      }
+      const submitted = retryExecution(execution[1], body.attempt_id, { resume: execution[2] === 'resume' });
+      submitted.promise.catch(() => {}); // Lifecycle and errors are recorded in the timeline.
+      return sendJson(res, 202, { accepted: true, task_id: submitted.task_id, run_id: submitted.run_id });
+    } catch (err) {
+      return sendJson(res, 409, { error: err.message });
+    }
   }
 
   // 3. Unified "Needs You" Approval & Decision Inbox
@@ -1563,6 +1698,12 @@ async function handleApi(req, res, urlObj, authCtx = { isRemote: false, device: 
     }
     if (method === 'POST' && subAction === 'input') {
       const body = await readBody(req);
+      if (body.expected_prompt_at !== undefined) {
+        const current = getPtySession(ptyId, { includeScrollback: false });
+        if (current?.status !== 'needs_input' || current.updated_at !== body.expected_prompt_at) {
+          return sendJson(res, 409, { error: '终端提示已变化，请重新查看' });
+        }
+      }
       const out = writePtyInput(ptyId, body.data ?? '');
       return sendJson(res, out.ok ? 200 : 400, out);
     }
@@ -1661,17 +1802,6 @@ async function handleApi(req, res, urlObj, authCtx = { isRemote: false, device: 
 }
 
 export function startServer(port = PORT, host = HOST) {
-  getDb();
-  const recoveredIds = recoverOrphanedRuns();
-  if (recoveredIds.length > 0) {
-    console.log(`✦ Corda recovered ${recoveredIds.length} orphaned running thread(s): ${recoveredIds.join(', ')}`);
-  }
-  syncMarkdownMirror();
-  startSleepTimeDaemon();
-  startAutomationsDaemon((targetThreadId, promptText, opts) =>
-    runThreadTurn(targetThreadId, promptText, opts)
-  );
-
   const server = http.createServer(async (req, res) => {
     try {
       const urlObj = new URL(req.url || '/', `http://${host}:${port}`);
@@ -1712,15 +1842,34 @@ export function startServer(port = PORT, host = HOST) {
     }
   });
 
-  activeHttpServerRef = server;
-  server.on('close', () => {
-    closeAllPtySessions();
-  });
-
-  return new Promise((resolve) => {
+  // A second daemon that cannot bind must not reset another daemon's live runs.
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
     server.listen(port, host, () => {
-      console.log(`✦ Corda ${CORDA_VERSION} Server listening at http://${host}:${port}`);
-      resolve(server);
+      server.off('error', reject);
+      try {
+        getDb();
+        const recoveredIds = recoverOrphanedRuns();
+        if (recoveredIds.length > 0) {
+          console.log(`✦ Corda recovered ${recoveredIds.length} orphaned running thread(s): ${recoveredIds.join(', ')}`);
+        }
+        syncMarkdownMirror();
+        startSleepTimeDaemon();
+        startAutomationsDaemon((targetThreadId, promptText, opts) =>
+          runThreadTurn(targetThreadId, promptText, opts)
+        );
+        activeHttpServerRef = server;
+        server.on('close', () => {
+          if (activeHttpServerRef === server) activeHttpServerRef = null;
+          closeAllPtySessions();
+        });
+        resumePendingTurns();
+        console.log(`✦ Corda ${CORDA_VERSION} Server listening at http://${host}:${server.address().port}`);
+        resolve(server);
+      } catch (err) {
+        server.close();
+        reject(err);
+      }
     });
   });
 }

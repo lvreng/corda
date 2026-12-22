@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { ModelSelect } from './ModelEffort';
 import { X } from 'lucide-react';
 import type { CategoryItem, ComputeHostItem, ProvidersStatus } from '../types';
 
@@ -183,18 +184,7 @@ export const NewSubThreadModal: React.FC<NewSubThreadModalProps> = ({
             </div>
             <div className="form-field">
               <label>指定模型</label>
-              <select
-                className="prism-select"
-                style={{ height: 34 }}
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-              >
-                {(activeProv?.models || [model]).map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
+              <ModelSelect title="指定模型" provider={activeProv} model={model} onChange={setModel} />
             </div>
           </div>
 

@@ -1,5 +1,5 @@
 /**
- * Corda 2.0 Decoupled Headless Daemon (`cordad`) Lifecycle Manager.
+ * Corda Decoupled Headless Daemon (`cordad`) Lifecycle Manager.
  * Inspired by Orca's daemon/shell separation:
  *  - Closing the Electron window destroys 100% of GPU/Renderer processes (0 idle GPU/RAM),
  *    while lightweight headless `cordad` (~40MB Node) keeps sub-threads, Sleep-Time,
@@ -8,6 +8,7 @@
  *    `data/cordad.json` (mode 0600) so Electron & `corda` CLI attach seamlessly.
  */
 
+import { CORDA_VERSION } from './version.mjs';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -39,7 +40,7 @@ export function writeDaemonState(info) {
       pid: process.pid,
       host: DEFAULT_HOST,
       port: DEFAULT_PORT,
-      version: '2.0.0',
+      version: CORDA_VERSION,
       standalone: true,
       started_at: new Date().toISOString(),
       ...info,
@@ -104,7 +105,7 @@ export async function getDaemonStatus(host = DEFAULT_HOST, port = DEFAULT_PORT) 
     pid: health?.daemon?.pid || (pidAlive ? state.pid : null),
     host,
     port,
-    version: health?.version || state?.version || '2.0.0',
+    version: health?.version || state?.version || CORDA_VERSION,
     started_at: health?.daemon?.started_at || state?.started_at || null,
     uptime_sec: health?.daemon?.uptime_sec ?? null,
     rss_mb: health?.daemon?.rss_mb ?? null,

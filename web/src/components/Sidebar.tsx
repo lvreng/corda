@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronRight,
   Cpu,
+  FolderDown,
   FolderInput,
   GitBranch,
   Layers,
@@ -11,6 +12,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
+import { modelChoices, ModelEffort, effortLevels } from './ModelEffort';
 import { triggerSidebarGlide } from '../motion/springEngine';
 import type { CategoryItem, ProvidersStatus, ThreadItem } from '../types';
 import { PrismCascadeMenu, type CascadeMenuItem } from './PrismCascadeMenu';
@@ -36,6 +38,7 @@ interface SidebarProps {
   onFoldThread: (threadId: string) => void;
   onDeleteThread: (threadId: string) => void;
   onNewSubThread: () => void;
+  onImportConversations?: () => void;
   onRunSleepCycle: () => void;
 }
 
@@ -45,8 +48,6 @@ const PROVIDER_SHORT: Record<string, string> = {
   openai_compat: 'API',
   simulator: 'SIM',
 };
-
-const EFFORT_RE = /^(.*?)\s*\((off|minimal|low|medium|high|xhigh|extra|max|auto)\)\s*$/i;
 
 export const Sidebar: React.FC<SidebarProps> = ({
   threads,
@@ -61,6 +62,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onFoldThread,
   onDeleteThread,
   onNewSubThread,
+  onImportConversations,
   onRunSleepCycle,
 }) => {
   const [query, setQuery] = useState('');
@@ -188,28 +190,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
   // Build authentic L1 -> L2 -> L3 Cascading Menu for the selected sub-thread!
   const threadCtxItems = useMemo((): CascadeMenuItem[] => {
     if (!ctxMenu) return [];
-    const t = ctxMenu.thread;
+    const t = threads.find((v) => v.id === ctxMenu.thread.id) || ctxMenu.thread;
     const providerList = providers?.providers || [];
 
     // L2 -> L3: Provider -> Model Family / Exact Models
     const modelL2: CascadeMenuItem[] = providerList.map((p) => {
-      const famMap = new Map<string, string[]>();
-      for (const m of p.models) {
-        const match = EFFORT_RE.exec(m);
-        const fam = match ? match[1].trim() : m;
-        if (!famMap.has(fam)) famMap.set(fam, []);
-        famMap.get(fam)!.push(m);
-      }
-
       const l3Items: CascadeMenuItem[] = [
         { id: `h-m-${p.id}`, type: 'header', label: `${p.name} · 选择模型 (L3)` },
       ];
-      for (const m of p.models.slice(0, 12)) {
+      const choices = modelChoices(p, t.provider === p.id ? t.model : '');
+      for (const { model: m, label, count } of choices) {
         const b = resolveModelBrand(p.id, m);
         l3Items.push({
           id: `m-${p.id}-${m}`,
-          label: m,
-          icon: <ModelGlyphCrystal brand={b} tier={resolveEffortTier(m)} size={14} inRow />,
+          label, keepOpenOnSelect: count > 1,
+          icon: <ModelGlyphCrystal brand={b} tier={resolveEffortTier(label)} size={14} inRow />,
           selected: t.provider === p.id && t.model === m,
           checked: t.provider === p.id && t.model === m,
           onSelect: () => onUpdateThread(t.id, { provider: p.id, model: m }),
@@ -219,10 +214,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       return {
         id: `p-${p.id}`,
         label: p.name,
-        badge: `${p.models.length}`,
+        badge: `${choices.length}`,
         icon: <ModelGlyphCrystal brand={resolveModelBrand(p.id, p.default_model)} tier="high" size={14} inRow />,
         selected: t.provider === p.id,
         children: l3Items,
+        footer: t.provider === p.id && effortLevels(p, t.model).length > 1
+          ? <ModelEffort provider={p} model={t.model} title="子对话推理强度"
+              onChange={(m) => onUpdateThread(t.id, { provider: p.id, model: m })} />
+          : undefined,
         submenuWidth: 242,
       };
     });
@@ -336,7 +335,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         onSelect: () => onDeleteThread(t.id),
       },
     ];
-  }, [ctxMenu, providers, categories, catMap, handleSelectWithGlide, onReclassifyThread, onUpdateThread, onFoldThread, onDeleteThread]);
+  }, [ctxMenu, threads, providers, categories, catMap, handleSelectWithGlide, onReclassifyThread, onUpdateThread, onFoldThread, onDeleteThread]);
 
   return (
     <aside className="sidebar" aria-label="对话导航与分类子对话">
@@ -373,7 +372,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </button>
       )}
 
-      {/* Search & New Sub-Thread */}
+      {/* Search, Import Other Agents & New Sub-Thread */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
         <div className="sidebar-search" style={{ flex: 1 }}>
           <Search size={13} color="var(--fg-muted)" />
@@ -385,6 +384,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
             aria-label="筛选分类子对话"
           />
         </div>
+        {onImportConversations && (
+          <button
+            type="button"
+            className="prism-btn is-icon"
+            data-testid="sidebar-import-agents-btn"
+            onClick={onImportConversations}
+            title="导入其他 Agent 对话（Antigravity / Codex / Claude Code / Cursor / 文件）"
+            aria-label="导入其他 Agent 对话"
+          >
+            <FolderDown size={15} color="var(--primary)" />
+          </button>
+        )}
         <button
           type="button"
           className="prism-btn is-icon"

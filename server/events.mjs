@@ -15,10 +15,43 @@ export function addSseClient(res) {
   });
 }
 
+// A synchronous transaction must not publish state that could still be rolled back.
+let stagedEvents = null;
+export function atomicWrite(fn) {
+  if (stagedEvents) return fn(getDb());
+  const db = getDb();
+  db.exec('BEGIN IMMEDIATE');
+  const pending = [];
+  stagedEvents = pending;
+  let result;
+  try {
+    result = fn(db);
+    if (result?.then) throw new TypeError('atomicWrite requires a synchronous function');
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  } finally {
+    stagedEvents = null;
+  }
+  for (const [type, data] of pending) broadcastEvent(type, data);
+  return result;
+}
+
 export function broadcastEvent(type, data) {
+  if (stagedEvents) {
+    stagedEvents.push([type, data]);
+    return;
+  }
   const payload = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const res of clients) {
     try {
+      // Reconnect slow consumers with a current snapshot instead of buffering without bound.
+      if (res.writableLength > 2 * 1024 * 1024) {
+        clients.delete(res);
+        res.destroy();
+        continue;
+      }
       res.write(payload);
     } catch {
       clients.delete(res);

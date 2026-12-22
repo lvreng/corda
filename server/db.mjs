@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { agyModelName } from './agy-models.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { tokenizeForIndex, estimateTokens } from './tokenizer.mjs';
 
@@ -166,18 +167,18 @@ export const DEFAULT_SETTINGS = {
   },
   providers: {
     defaultMainProvider: 'antigravity',
-    defaultMainModel: 'Gemini 4 Carbon (Medium)',
+    defaultMainModel: 'Gemini Carbon (Medium)',
     defaultSubProvider: 'antigravity',
-    defaultSubModel: 'Gemini 4 Carbon (Low)',
+    defaultSubModel: 'Gemini Carbon (Low)',
     agyPermissionMode: 'sandbox', // sandbox | auto | accept-edits | default
     defaultCodexModel: 'gpt-6.2-astra',
     codexReasoningEffort: 'low',
     codexSandboxMode: 'read-only',
     defaultClaudeModel: 'claude-sonnet-4-6',
     claudePermissionMode: 'default', // default | acceptEdits | bypassPermissions
-    openaiCompatBaseUrl: 'http://127.0.0.1:11434/v1',
+    openaiCompatBaseUrl: '',
     openaiCompatApiKey: '',
-    openaiCompatModel: 'qwen2.5:14b',
+    openaiCompatModel: 'Muse Glimmer 1.5 30B (High)',
     autoFailoverOnQuota: true,
     quotaFailoverThresholdPct: 10,
     failoverChain: ['antigravity', 'codex', 'claude', 'openai_compat'],
@@ -196,6 +197,11 @@ export const DEFAULT_SETTINGS = {
     autoRouteArtifacts: true,
   },
   orchestration: {
+    enabled: true, // true = 编排模式（主控规划与调度子代理） | false = 直答模式（仅主对话处理）
+    subAgentModelMode: 'auto_difficulty', // 'auto_difficulty' | 'fixed'
+    subAgentProvider: '', // fixed 模式下生效，为空时回退至 providers.defaultSubProvider
+    subAgentModel: '', // fixed 模式下生效，为空时回退至 providers.defaultSubModel
+    difficultyPreset: 'balanced', // 'balanced' | 'speed' | 'quality' | 'hybrid'
     nonBlockingMain: true,
     maxMainConcurrency: 4,
     fastRouterMode: true,
@@ -206,8 +212,8 @@ export const DEFAULT_SETTINGS = {
   },
   worktree: {
     rootDir: fs.existsSync('/mnt/data') ? '/mnt/data/corda-worktrees' : path.join(os.homedir(), '.corda-worktrees'),
-    autoSymlinkDirs: ['node_modules', '.venv', '.env'],
-    runSetupScript: true,
+    autoSymlinkDirs: ['node_modules', '.venv'],
+    runSetupScript: false,
     cleanupPolicy: {
       removeMerged: true,
       maxAgeDays: 14,
@@ -302,7 +308,7 @@ function initSchema(db) {
       priority TEXT NOT NULL DEFAULT 'P1',
       tags_json TEXT NOT NULL DEFAULT '[]',
       provider TEXT NOT NULL DEFAULT 'antigravity',
-      model TEXT NOT NULL DEFAULT 'Gemini 4 Carbon (Medium)',
+      model TEXT NOT NULL DEFAULT 'Gemini Carbon (Medium)',
       effort TEXT NOT NULL DEFAULT 'medium',
       enabled_skills_json TEXT NOT NULL DEFAULT '[]',
       external_session_id TEXT DEFAULT '',
@@ -318,6 +324,17 @@ function initSchema(db) {
       last_activity_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS pending_turns (
+      queue_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+      content TEXT NOT NULL,
+      options_json TEXT NOT NULL,
+      queue_mode TEXT NOT NULL,
+      enqueued_at INTEGER NOT NULL,
+      sort_order INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_pending_order ON pending_turns(thread_id, sort_order);
+
     CREATE TABLE IF NOT EXISTS messages (
       id TEXT PRIMARY KEY,
       thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -332,6 +349,14 @@ function initSchema(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_messages_thread_seq ON messages(thread_id, seq);
     CREATE INDEX IF NOT EXISTS idx_messages_compacted ON messages(thread_id, compacted_into_summary_id);
+
+    CREATE TABLE IF NOT EXISTS imported_message_keys (
+      thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+      source_key TEXT NOT NULL,
+      message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+      PRIMARY KEY(thread_id, source_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_imported_message ON imported_message_keys(message_id);
 
     CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
       msg_id UNINDEXED,
@@ -575,6 +600,56 @@ function initSchema(db) {
       updated_at TEXT NOT NULL
     );
 
+    -- A conversation can host many unrelated jobs. Task identity survives a retry.
+    CREATE TABLE IF NOT EXISTS execution_runs (
+      id TEXT PRIMARY KEY,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS execution_tasks (
+      id TEXT PRIMARY KEY,
+      workflow_id TEXT NOT NULL REFERENCES execution_runs(id) ON DELETE CASCADE,
+      parent_task_id TEXT REFERENCES execution_tasks(id) ON DELETE SET NULL,
+      thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      dependencies_json TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL,
+      active_attempt_id TEXT,
+      merged_into TEXT,
+      note TEXT NOT NULL DEFAULT '',
+      acknowledged_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_exec_attention ON execution_tasks(status,acknowledged_at);
+    CREATE INDEX IF NOT EXISTS idx_exec_thread ON execution_tasks(thread_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_exec_parent ON execution_tasks(parent_task_id);
+    CREATE INDEX IF NOT EXISTS idx_exec_run ON execution_tasks(workflow_id, created_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_exec_active ON execution_tasks(active_attempt_id);
+    CREATE INDEX IF NOT EXISTS idx_exec_updated ON execution_tasks(updated_at DESC);
+    CREATE TABLE IF NOT EXISTS execution_attempts (
+      id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL REFERENCES execution_tasks(id) ON DELETE CASCADE,
+      attempt_no INTEGER NOT NULL,
+      input_message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+      result_message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+      provider TEXT NOT NULL, model TEXT NOT NULL, host TEXT NOT NULL, cwd TEXT NOT NULL,
+      options_json TEXT NOT NULL,
+      status TEXT NOT NULL,
+      detail TEXT NOT NULL DEFAULT '',
+      started_at TEXT NOT NULL,
+      finished_at TEXT,
+      UNIQUE(task_id, attempt_no)
+    );
+    CREATE INDEX IF NOT EXISTS idx_exec_input ON execution_attempts(input_message_id);
+    CREATE INDEX IF NOT EXISTS idx_exec_result ON execution_attempts(result_message_id);
+    CREATE TABLE IF NOT EXISTS thread_deliveries (
+      fold_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+      thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+      source_id TEXT REFERENCES messages(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_delivery_source ON thread_deliveries(source_id);
+    CREATE INDEX IF NOT EXISTS idx_delivery_thread ON thread_deliveries(thread_id);
+
     CREATE TABLE IF NOT EXISTS task_traces (
       id TEXT PRIMARY KEY,
       run_id TEXT NOT NULL DEFAULT '',
@@ -653,7 +728,7 @@ function seedDefaults(db) {
         id, kind, parent_thread_id, title, goal, category, status, priority,
         tags_json, provider, model, effort, external_session_id, fold_summary,
         working_dir, pinned, unread_count, created_at, updated_at, last_activity_at
-      ) VALUES (?, 'main', NULL, ?, ?, 'planning', 'idle', 'P0', ?, 'antigravity', 'Gemini 4 Carbon (Medium)', 'medium', '', '', ?, 1, 0, ?, ?, ?)
+      ) VALUES (?, 'main', NULL, ?, ?, 'planning', 'idle', 'P0', ?, 'antigravity', 'Gemini Carbon (Medium)', 'medium', '', '', ?, 1, 0, ?, ?, ?)
     `).run(
       'main',
       '永续主控中枢 · Perpetual Core',
@@ -768,6 +843,16 @@ export function getSettings(db = getDb()) {
     } catch {
       // ignore corrupted row
     }
+  }
+  // Normalize legacy selections on read. Do not rewrite settings or past attempts on startup.
+  const { providers, orchestration } = out;
+  if (providers.defaultMainProvider === 'antigravity') {
+    providers.defaultMainModel = agyModelName(providers.defaultMainModel);
+    orchestration.fastRouterModel = agyModelName(orchestration.fastRouterModel);
+  }
+  if (providers.defaultSubProvider === 'antigravity') providers.defaultSubModel = agyModelName(providers.defaultSubModel);
+  if ((orchestration.subAgentProvider || providers.defaultSubProvider) === 'antigravity') {
+    orchestration.subAgentModel = agyModelName(orchestration.subAgentModel);
   }
   return out;
 }

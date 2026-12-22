@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getDb } from './db.mjs';
+import { lastTask, listExecutions } from './execution-engine.mjs';
 import { broadcastEvent, recordCollabEvent } from './events.mjs';
 import { validateSafeMediaFile } from './media-utils.mjs';
 import { getThread, listCategories, listThreads } from './memory-engine.mjs';
@@ -413,9 +414,32 @@ export function getNeedsYouInbox({ ptySessions = [] } = {}) {
     }
   }
 
+  // A failed verification can have no media, patch or annotation to put in the inbox.
+  const threads = listThreads({ includeArchived: false });
+  const attention = listExecutions({ attention: true, limit: 200 });
+  const reported = new Set(attention.map(task => task.thread_id));
+  for (const task of attention) {
+    const label = { review: '待复核', failed: '执行失败', interrupted: '执行中断' }[task.status];
+    items.push({
+      id: `task:${task.id}`, kind: 'task_review', priority: 'high',
+      title: `${label}：${task.title}`, subtitle: task.detail || '请核对已有结果后再决定是否重试',
+      thread_id: task.thread_id, task_id: task.id, attempt_id: task.active_attempt_id,
+      workflow_id: task.workflow_id, can_retry: task.can_retry, created_at: task.updated_at,
+    });
+  }
+  for (const thread of threads.filter(t => t.status === 'review' && !reported.has(t.id))) {
+    const last = lastTask(thread.id);
+    if (last?.acknowledged_at && ['review', 'failed', 'interrupted'].includes(last.status)) continue;
+    items.push({
+      id: `review:${thread.id}`, kind: 'task_review', priority: 'high',
+      title: `待复核：${thread.title}`, subtitle: '查看执行记录，核对结果或补充要求',
+      thread_id: thread.id, created_at: thread.updated_at,
+    });
+  }
+
   // C. Threads with isolated Git Worktrees carrying unmerged changes
-  const wtThreads = listThreads({ includeArchived: false }).filter(
-    (t) => t.kind === 'sub' && t.worktree_path && t.status !== 'running'
+  const wtThreads = threads.filter(
+    (t) => t.kind === 'sub' && t.worktree_path && !reported.has(t.id) && !['running', 'queued', 'review'].includes(t.status)
   );
   for (const t of wtThreads.slice(0, 12)) {
     const diff = getWorktreeDiff(t.worktree_path, t.base_repo_dir, t.worktree_branch);

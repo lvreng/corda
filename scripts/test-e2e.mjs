@@ -15,7 +15,7 @@ const execFileAsync = promisify(execFile);
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismclaw-e2e-'));
 process.env.PRISMCLAW_DATA_DIR = tmpDir;
 
-const { closeDb, getDb, MEMORY_MIRROR_DIR } = await import('../server/db.mjs');
+const { closeDb, getDb, getSettings, updateSettingSection, MEMORY_MIRROR_DIR } = await import('../server/db.mjs');
 const {
   appendMessage,
   assembleWorkingContext,
@@ -40,6 +40,8 @@ const {
   findHighlyMatchingReusableSubThread,
   foldSubThreadToMain,
   parsePrismActions,
+  resolveDifficultyTierMatrix,
+  resolveSubAgentModelRouting,
   runSleepTimeCycle,
   runThreadTurn,
   submitThreadTurn,
@@ -161,13 +163,34 @@ try {
     assert.ok(agy && codex, 'Provider descriptors must always be returned in CI');
   }
 
-  const testPort = 44319;
-  server = await startServer(testPort, '127.0.0.1');
+  server = await startServer(0, '127.0.0.1');
+  const testPort = server.address().port;
+  await assert.rejects(startServer(testPort, '127.0.0.1'), { code: 'EADDRINUSE' });
+  const demoKey = 'test-only-credential';
+  updateSettingSection('providers', { openaiCompatBaseUrl: '', openaiCompatApiKey: demoKey });
   const bootRes = await fetch(`http://127.0.0.1:${testPort}/api/bootstrap`);
   assert.equal(bootRes.status, 200);
   const bootJson = await bootRes.json();
   assert.ok(bootJson.threads.length >= 4, 'Bootstrap should include Main + Sub-Threads');
   assert.ok(bootJson.dag.stats.summary_nodes >= 4, 'Bootstrap DAG should include multi-tier summaries');
+
+  assert.equal(bootJson.settings.providers.openaiCompatKeyConfigured, true);
+  assert.ok(!JSON.stringify(bootJson).includes(demoKey));
+  const settingsUrl = `http://127.0.0.1:${testPort}/api/settings`;
+  const publicProviders = (await (await fetch(settingsUrl)).json()).providers;
+  assert.ok(!('openaiCompatApiKey' in publicProviders));
+  const saveProviders = async providers => {
+    const response = await fetch(settingsUrl, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ providers }),
+    });
+    assert.equal(response.status, 200);
+    assert.ok(!(await response.text()).includes(demoKey));
+  };
+  await saveProviders(publicProviders);
+  assert.equal(getSettings().providers.openaiCompatApiKey, demoKey);
+  await saveProviders({ openaiCompatBaseUrl: `http://127.0.0.1:${testPort}/mock` });
+  assert.equal(getSettings().providers.openaiCompatApiKey, '');
+  await saveProviders({ openaiCompatBaseUrl: '' });
 
   const uiRes = await fetch(`http://127.0.0.1:${testPort}/`);
   assert.equal(uiRes.status, 200);
@@ -728,6 +751,17 @@ try {
   const tokenMatch = uiHtml.match(/<meta\s+name="corda-token"\s+content="([^"]+)"/i);
   assert.ok(tokenMatch && tokenMatch[1].length >= 32, 'index.html must inject per-session corda-token meta tag');
   const cordaToken = tokenMatch[1];
+  const historyUrl = `http://127.0.0.1:${testPort}/api/executions`;
+  const history = await (await fetch(`${historyUrl}?threadId=${coalSub.id}`)).json();
+  const completed = history.tasks.find(t => t.status === 'done');
+  assert.ok(completed?.active_attempt_id && completed.attempts[0].result_message_id);
+  assert.ok(history.tasks.every(t => t.thread_id === coalSub.id));
+  assert.ok(!JSON.stringify(history).includes('options_json'));
+  const staleRetry = await fetch(`${historyUrl}/${completed.id}/retry`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Corda-Token': cordaToken },
+    body: JSON.stringify({ attempt_id: completed.active_attempt_id }),
+  });
+  assert.equal(staleRetry.status, 409, 'Completed work cannot be replayed through retry');
 
   // Cross-site Origin must be rejected (403)
   const evilOriginRes = await fetch(`http://127.0.0.1:${testPort}/api/terminal/exec`, {
@@ -1125,20 +1159,20 @@ try {
   console.log('   ✓ Zero-Trust Remote Mobile Pairing + CSRF Defense + Default Terminal Block + Instant Revocation PASS');
 
   // ==========================================================================
-  // Corda 2.0 End-to-End Verification Suite (#19 - #25)
+  // Corda End-to-End Verification Suite (#19 - #25)
   // ==========================================================================
 
-  console.log('19. Testing Corda 2.0 Health, Agent-Context Schema & Self-Driving CLI Deliverable Publish...');
+  console.log('19. Testing Corda Health, Agent-Context Schema & Self-Driving CLI Deliverable Publish...');
   const health2 = await (await fetch(`http://127.0.0.1:${testPort}/api/health`)).json();
-  assert.equal(health2.version, '2.0.0', 'Health endpoint must report Corda version 2.0.0');
+  assert.equal(health2.version, '2.1.0', 'Health endpoint must report Corda version 2.1.0');
   assert.ok(health2.daemon && typeof health2.daemon.pid === 'number' && typeof health2.daemon.rss_mb === 'number');
 
   const daemonStatus = await (await fetch(`http://127.0.0.1:${testPort}/api/daemon/status`)).json();
   assert.equal(daemonStatus.ok, true);
-  assert.equal(daemonStatus.version, '2.0.0');
+  assert.equal(daemonStatus.version, '2.1.0');
 
   const agentCtx = await (await fetch(`http://127.0.0.1:${testPort}/api/agent-context`)).json();
-  assert.equal(agentCtx.version, '2.0.0');
+  assert.equal(agentCtx.version, '2.1.0');
   assert.ok(Array.isArray(agentCtx.commands) && agentCtx.commands.length >= 10, 'Agent context must advertise CLI commands');
 
   // Invoke actual self-driving CLI `bin/corda.mjs deliverable publish` against live test server!
@@ -1178,9 +1212,9 @@ try {
     delivList.deliverables.some((d) => d.id === cliJson.deliverable.id && d.registered === true),
     'Explicitly registered CLI deliverable must appear in /api/deliverables'
   );
-  console.log('   ✓ Corda 2.0 Health/Daemon + /api/agent-context + Self-Driving CLI Deliverable Registration PASS');
+  console.log('   ✓ Corda Health/Daemon + /api/agent-context + Self-Driving CLI Deliverable Registration PASS');
 
-  console.log('20. Testing Corda 2.0 Production Worktree Engine (.corda.yaml sharedDirs, setupScript & Safe Cleanup)...');
+  console.log('20. Testing Corda Production Worktree Engine (.corda.yaml sharedDirs, setupScript & Safe Cleanup)...');
   const wtExtRoot = path.join(tmpDir, 'ext-worktrees');
   await fetch(`http://127.0.0.1:${testPort}/api/settings`, {
     method: 'PATCH',
@@ -1306,7 +1340,7 @@ try {
   assert.ok(dmHtml.includes('corda-design-pick') && dmHtml.includes('__cordaDesignPickerInstalled'));
   console.log('   ✓ Line-Level Annotations CRUD + Batch Dispatch + Design Mode Picker Injection PASS');
 
-  console.log('22. Testing Corda 2.0 Scheduled Automations (5-Field Cron Matcher + CRUD + Manual Trigger)...');
+  console.log('22. Testing Corda Scheduled Automations (5-Field Cron Matcher + CRUD + Manual Trigger)...');
   const { matchesCronExpression } = await import('../server/automations-engine.mjs');
   assert.equal(matchesCronExpression('30 9 * * 1-5', new Date('2026-12-14T09:30:00')), true, 'Mon 09:30 must match 30 9 * * 1-5');
   assert.equal(matchesCronExpression('30 9 * * 1-5', new Date('2026-12-13T09:30:00')), false, 'Sun 09:30 must not match 1-5');
@@ -1497,7 +1531,170 @@ try {
   assert.equal(approvedRes.status, 200, 'Trusted-worker with matching fingerprint must approve and enable cleanly');
   console.log(`   ✓ Three-Tier Extensions (Theme Pack + Sandboxed Widget CSP + Fingerprint ${unapprovedJson.fingerprint}) PASS`);
 
-  console.log('\n✦ ALL CORDA 2.0 E2E TESTS PASSED (25/25) ✦');
+  console.log('26. Testing Orchestration Mode (Auto-Difficulty Tier Routing, Fixed Sub-Model Enforcement & Direct Mode)...');
+  // 26a. Deterministic difficulty tier matrix across presets using real multi-provider catalog
+  const mockProvidersStatus = {
+    checked_at: new Date().toISOString(),
+    providers: [
+      {
+        id: 'antigravity',
+        name: 'Google Antigravity CLI',
+        authenticated: true,
+        installed: true,
+        default_model: 'Gemini 4 Carbon (Medium)',
+        models: [
+          'Gemini 4 Carbon (Low)',
+          'Gemini 4 Carbon (Medium)',
+          'Gemini 4 Carbon (High)',
+          'Gemini 4 Neon (High)',
+          'Gemini 4 Neon (XHigh)',
+          'Claude Opus 5.5 (High)',
+        ],
+      },
+      {
+        id: 'codex',
+        name: 'OpenAI Codex CLI',
+        authenticated: true,
+        installed: true,
+        default_model: 'gpt-6.2-astra',
+        models: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'],
+      },
+    ],
+  };
+
+  const balancedMatrix = resolveDifficultyTierMatrix(mockProvidersStatus, undefined, {
+    preferredProvider: 'antigravity',
+    preset: 'balanced',
+  });
+  assert.equal(balancedMatrix.simple.model, 'Gemini 4 Carbon (Low)', 'Simple tier should map to fast Low model');
+  assert.equal(balancedMatrix.medium.model, 'Gemini 4 Carbon (Medium)', 'Medium tier should map to balanced Medium model');
+  assert.equal(balancedMatrix.complex.model, 'Gemini 4 Neon (High)', 'Complex tier should map to High flagship model');
+
+  const hybridMatrix = resolveDifficultyTierMatrix(mockProvidersStatus, undefined, {
+    preferredProvider: 'antigravity',
+    preset: 'hybrid',
+  });
+  assert.equal(hybridMatrix.simple.provider, 'antigravity');
+  assert.equal(hybridMatrix.medium.provider, 'codex', 'Hybrid preset should route medium tasks to Codex');
+  assert.equal(hybridMatrix.complex.provider, 'antigravity');
+
+  // 26b. Auto-difficulty routing honors explicit difficulty AND validates LLM model picks (rejecting hallucinated names)
+  const autoSimple = resolveSubAgentModelRouting({
+    payload: { title: '翻译配置说明', difficulty: 'simple' },
+    activeProvider: 'antigravity',
+    orchestrationPolicy: {
+      enabled: true,
+      subAgentModelMode: 'auto_difficulty',
+      difficultyPreset: 'balanced',
+      difficultyMatrix: balancedMatrix,
+    },
+    providersStatus: mockProvidersStatus,
+  });
+  assert.equal(autoSimple.provider, 'antigravity');
+  assert.equal(autoSimple.model, 'Gemini 4 Carbon (Low)');
+  assert.equal(autoSimple.difficulty, 'simple');
+
+  const autoComplexValidated = resolveSubAgentModelRouting({
+    payload: { title: '分布式架构深度重构', difficulty: 'complex', provider: 'codex', model: 'gpt-6.3-astra' },
+    activeProvider: 'antigravity',
+    orchestrationPolicy: {
+      enabled: true,
+      subAgentModelMode: 'auto_difficulty',
+      difficultyPreset: 'balanced',
+      difficultyMatrix: balancedMatrix,
+    },
+    providersStatus: mockProvidersStatus,
+  });
+  assert.equal(autoComplexValidated.provider, 'codex');
+  assert.equal(autoComplexValidated.model, 'gpt-6.3-astra');
+  assert.equal(autoComplexValidated.routing_source, 'main_llm');
+
+  const autoHallucinatedFallback = resolveSubAgentModelRouting({
+    payload: { title: '算法求解器深度调试', difficulty: 'complex', provider: 'codex', model: 'non-existent-model-99' },
+    activeProvider: 'antigravity',
+    orchestrationPolicy: {
+      enabled: true,
+      subAgentModelMode: 'auto_difficulty',
+      difficultyPreset: 'balanced',
+      difficultyMatrix: balancedMatrix,
+    },
+    providersStatus: mockProvidersStatus,
+  });
+  assert.equal(autoHallucinatedFallback.model, 'Gemini 4 Neon (High)', 'Hallucinated model must safely fall back to tier matrix');
+
+  // 26c. Fixed mode strictly overrides LLM provider/model guesses
+  const fixedRoute = resolveSubAgentModelRouting({
+    payload: { title: '任意任务', difficulty: 'simple', provider: 'antigravity', model: 'Gemini 4 Carbon (Low)' },
+    activeProvider: 'antigravity',
+    orchestrationPolicy: {
+      enabled: true,
+      subAgentModelMode: 'fixed',
+      fixedProvider: 'codex',
+      fixedModel: 'gpt-6.2-astra',
+      difficultyPreset: 'balanced',
+      difficultyMatrix: balancedMatrix,
+    },
+    providersStatus: mockProvidersStatus,
+  });
+  assert.equal(fixedRoute.provider, 'codex');
+  assert.equal(fixedRoute.model, 'gpt-6.2-astra');
+  assert.equal(fixedRoute.routing_mode, 'fixed');
+
+  // 26d. GET /api/orchestration/matrix + Direct Mode (`orchestration_enabled: false`) suppresses sub-thread dispatch
+  const matrixRes = await (await fetch(`http://127.0.0.1:${testPort}/api/orchestration/matrix?preset=quality`)).json();
+  assert.ok(matrixRes.matrix?.simple?.model && matrixRes.matrix?.medium?.model && matrixRes.matrix?.complex?.model);
+  assert.equal(matrixRes.matrix.preset, 'quality');
+
+  const directTurn = await (
+    await fetch(`http://127.0.0.1:${testPort}/api/threads/main/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Corda-Token': cordaToken },
+      body: JSON.stringify({
+        content: '帮我并行拆分并设计一个全新量子网络协议架构方案',
+        provider: 'simulator',
+        model: 'prism-sim-orchestrator',
+        orchestration_enabled: false,
+        sync: true,
+      }),
+    })
+  ).json();
+  assert.equal(
+    (directTurn.dispatched || []).length,
+    0,
+    'When orchestration_enabled=false (direct mode), main thread must NOT dispatch sub-threads'
+  );
+  assert.ok(
+    String(directTurn.assistant_message?.content || '').includes('编排模式已关闭'),
+    'Direct mode turn should respond directly in main conversation'
+  );
+
+  // 26e. Orchestration Mode ON + auto_difficulty records difficulty & routing metadata on dispatched actions
+  const orchTurn = await (
+    await fetch(`http://127.0.0.1:${testPort}/api/threads/main/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Corda-Token': cordaToken },
+      body: JSON.stringify({
+        content: '帮我并行拆分调研一个全新星链边缘调度系统并给出架构与落地清单',
+        provider: 'simulator',
+        model: 'prism-sim-orchestrator',
+        orchestration_enabled: true,
+        sub_model_mode: 'auto_difficulty',
+        difficulty_preset: 'balanced',
+        sync: true,
+      }),
+    })
+  ).json();
+  const dispatchedActs = (orchTurn.actions || []).filter((a) => a.type === 'dispatch_subtask');
+  assert.ok(dispatchedActs.length >= 2, 'Orchestration mode ON must dispatch sub-tasks');
+  assert.ok(
+    dispatchedActs.every((a) => a.routing_mode === 'auto_difficulty' && ['simple', 'medium', 'complex'].includes(a.difficulty)),
+    'Every dispatched action must carry auto_difficulty routing metadata and difficulty tier'
+  );
+  console.log(
+    `   ✓ Orchestration Mode (Auto-Difficulty Matrix + Fixed Lock + Direct Suppression + API Matrix) PASS`
+  );
+
+  console.log('\n✦ ALL CORDA 2.1 E2E TESTS PASSED (26/26) ✦');
 } finally {
   if (server) server.close();
   closeDb();

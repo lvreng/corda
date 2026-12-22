@@ -100,7 +100,7 @@ export const ScientificDiagram: React.FC<ScientificDiagramProps> = ({
       {!compact && (
         <g fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fontSize="10" fill={muted}>
           <text x="26" y="34" fontWeight="700" fill={amber}>{FIG_NUM[id]}</text>
-          <text x="80" y="34" opacity="0.82">CORDA 2.0 · SYSTEM ARCHITECTURE SCHEMATIC</text>
+          <text x="80" y="34" opacity="0.82">CORDA 2.1 · SYSTEM ARCHITECTURE SCHEMATIC</text>
           <text x="614" y="34" textAnchor="end" opacity="0.65">SCALE 1:1</text>
         </g>
       )}
