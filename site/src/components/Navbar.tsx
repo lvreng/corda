@@ -65,7 +65,7 @@ export const Navbar: React.FC<NavbarProps> = ({ lang, onToggleLang }) => {
         <a href="#top" className="nav-brand" aria-label="Corda Home">
           <CordaEmblem size={28} />
           <span className="nav-brand-name">Corda</span>
-          <span className="nav-brand-ver">2.1</span>
+          <span className="nav-brand-ver">2.0</span>
         </a>
 
         <nav className="nav-links" aria-label={lang === 'zh' ? '主导航' : 'Primary navigation'}>

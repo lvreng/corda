@@ -175,7 +175,7 @@ export const MissionsTimelineSection: React.FC<MissionsTimelineSectionProps> = (
 
             <div className="run-vs-box">
               <div className="run-vs-row">
-                <span className="run-vs-label is-primary">Corda</span>
+                <span className="run-vs-label is-primary">Corda 2.0</span>
                 <span className="run-vs-track">
                   <span className="run-vs-fill is-gold" style={{ width: `${cordaPct}%` }} />
                 </span>

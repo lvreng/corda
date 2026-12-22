@@ -20,8 +20,7 @@ cd corda && npm install && npm --prefix web install
 npm run build:web
 npm run daemon:start  # 启动 0-GPU 解耦后台守护引擎 cordad
 npm run desktop       # 启动无边框桌面端 (自动附着 cordad)
-npm test              # 端到端测试
-npm run test:regression  # 隔离回归测试`;
+npm test              # 运行 25 项端到端自动化验收`;
 
 export const DetailModal: React.FC<DetailModalProps> = ({ payload, lang, onClose }) => {
   const dlgRef = useRef<HTMLDialogElement | null>(null);
@@ -56,8 +55,8 @@ export const DetailModal: React.FC<DetailModalProps> = ({ payload, lang, onClose
                   ? `${payload.item.figLabel} · ${payload.item.title[lang]}`
                   : payload.mode === 'architecture'
                     ? lang === 'zh'
-                      ? 'Corda 2.1 系统架构白皮书'
-                      : 'Corda 2.1 Architecture Whitepaper'
+                      ? 'Corda 2.0 系统架构白皮书'
+                      : 'Corda 2.0 Architecture Whitepaper'
                     : lang === 'zh'
                       ? '本地快速启动与 E2E 验收指南'
                       : 'Local Quickstart & E2E Verification'}

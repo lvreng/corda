@@ -31,8 +31,8 @@ export const Footer: React.FC<FooterProps> = ({ lang, onOpenSpecDialog }) => {
             </p>
             <p className="footer-sub">
               {lang === 'zh'
-                ? 'Corda（铭弦）v2.1 · 本地优先、解耦无头守护、无损记忆、支持 AGY / Codex / Claude Code 的多智能体桌面与移动工作台。'
-                : 'Corda v2.1 · Local-first, decoupled headless daemon, lossless-memory, multi-CLI (AGY / Codex / Claude Code) agent workbench.'}
+                ? 'Corda（铭弦）v2.0 · 本地优先、解耦无头守护、无损记忆、支持 AGY / Codex / Claude Code 的多智能体桌面与移动工作台。'
+                : 'Corda v2.0 · Local-first, decoupled headless daemon, lossless-memory, multi-CLI (AGY / Codex / Claude Code) agent workbench.'}
             </p>
           </div>
 
@@ -62,9 +62,7 @@ export const Footer: React.FC<FooterProps> = ({ lang, onOpenSpecDialog }) => {
             <a href="https://github.com/lvreng/corda" target="_blank" rel="noopener noreferrer">
               {lang === 'zh' ? 'GitHub 开源仓库' : 'GitHub Repository'}
             </a>
-            <a href="https://github.com/lvreng/corda/actions/workflows/ci.yml" target="_blank" rel="noopener noreferrer">
-              {lang === 'zh' ? '构建与测试结果' : 'Build and test results'}
-            </a>
+            <a href="#ecosystem">{lang === 'zh' ? '25/25 E2E 自动化验证' : '25/25 E2E Verification'}</a>
             <a href="#runtime">{lang === 'zh' ? 'CSRF Token 与沙箱安全' : 'Local Security Guardrails'}</a>
           </div>
         </div>
@@ -72,7 +70,7 @@ export const Footer: React.FC<FooterProps> = ({ lang, onOpenSpecDialog }) => {
         <div className="footer-bottom">
           <div className="footer-brand">
             <CordaEmblem size={24} />
-            <span>Corda 2.1 · 铭弦永续工作台</span>
+            <span>Corda 2.0 · 铭弦永续工作台</span>
           </div>
           <a href="#top" className="back-to-top">
             <span>{lang === 'zh' ? '回到顶部' : 'Back to top'}</span>

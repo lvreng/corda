@@ -7,6 +7,7 @@ import { HeroGallery } from './components/HeroGallery';
 import { MemoryHudSection } from './components/MemoryHudSection';
 import { MissionsTimelineSection } from './components/MissionsTimelineSection';
 import { Navbar } from './components/Navbar';
+import { ReleaseHighlights } from './components/ReleaseHighlights';
 import { RuntimeRigSection } from './components/RuntimeRigSection';
 import { UiMotionShowcaseSection } from './components/UiMotionShowcaseSection';
 import type { Lang } from './data/content';
@@ -42,6 +43,8 @@ export const App: React.FC = () => {
           lang={lang}
           onOpenSpecDialog={(mode) => setModalPayload({ kind: 'spec', mode })}
         />
+
+        <ReleaseHighlights lang={lang} />
 
         <BentoHighlightsSection
           lang={lang}
